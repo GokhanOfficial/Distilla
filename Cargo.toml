@@ -19,7 +19,7 @@ base64 = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 pulldown-cmark = "0.13"
-lopdf = "0.36"
+lopdf = "0.42"
 rust-embed = { version = "8", features = ["mime-guess"] }
 mime_guess = "2"
 futures-util = "0.3"
