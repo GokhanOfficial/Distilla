@@ -1,6 +1,8 @@
 name: publish
 
 # Build the amd64 + arm64 image and push it to Docker Hub on every change that affects it, or manually.
+# Weekly: rebuilt without cache so the base image and OS packages stay fresh (the server pulls via Watchtower).
+# Pull requests (Dependabot included): build only, never push.
 on:
   push:
     branches: [main]
@@ -12,6 +14,9 @@ on:
       - Dockerfile
       - .dockerignore
       - .github/workflows/publish.yml
+  pull_request:
+  schedule:
+    - cron: "0 1 * * 1"   # Monday 04:00 (TR)
   workflow_dispatch:
 
 permissions:
@@ -52,7 +57,7 @@ jobs:
       # Without the secrets (e.g. a fork) the image is built but not pushed.
       - id: creds
         env:
-          HAS_CREDS: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+          HAS_CREDS: ${{ github.event_name != 'pull_request' && secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
         run: |
           echo "ok=$HAS_CREDS" >> "$GITHUB_OUTPUT"
           [ "$HAS_CREDS" = true ] || echo "::warning::Docker Hub secrets are missing; the image will not be pushed."
@@ -69,6 +74,7 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           pull: true
+          no-cache: ${{ github.event_name == 'schedule' }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ steps.creds.outputs.ok }}
           cache-from: type=gha,scope=${{ matrix.arch }}
