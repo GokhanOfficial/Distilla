@@ -16,7 +16,7 @@ on:
       - .github/workflows/publish.yml
   pull_request:
   schedule:
-    - cron: "0 1 * * 1"   # Monday 04:00 (TR)
+    - cron: "0 1 1 * *"   # 1st of month 04:00 (TR)
   workflow_dispatch:
 
 permissions:
