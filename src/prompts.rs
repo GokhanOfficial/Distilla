@@ -81,6 +81,49 @@ pub fn clean_markdown_fence(input: &str) -> String {
     stripped.trim().to_string()
 }
 
+/// Extracts a bare name from a raw model answer: first non-empty line, minus
+/// surrounding quotes/backticks/markdown, a "Dosya adı:" style prefix and a known extension.
+pub fn clean_ai_filename(raw: &str) -> String {
+    let line = raw
+        .replace("```", "")
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let quotes = |c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | '*' | '_' | '#' | '“' | '”' | '‘' | '’' | '«' | '»'
+        )
+    };
+    let mut name = line
+        .trim_matches(|c: char| quotes(c) || c.is_whitespace())
+        .to_string();
+
+    // Strip a leading label such as "Dosya adı:" / "Filename:".
+    if let Some((label, rest)) = name.split_once(':') {
+        let l = label.trim().to_lowercase();
+        if l.chars().count() <= 20
+            && (l.starts_with("dosya") || l.starts_with("file") || l.starts_with("başlık"))
+        {
+            name = rest
+                .trim_matches(|c: char| quotes(c) || c.is_whitespace())
+                .to_string();
+        }
+    }
+
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        const EXTS: [&str; 8] = [
+            "pdf", "md", "txt", "docx", "doc", "markdown", "html", "pptx",
+        ];
+        if !stem.is_empty() && EXTS.contains(&ext.trim().to_lowercase().as_str()) {
+            name = stem.to_string();
+        }
+    }
+    name
+}
+
 /// Sanitizes an AI-generated filename keeping Unicode letters (including Turkish), digits, and hyphens.
 pub fn sanitize_filename(raw: &str) -> String {
     let cleaned = raw
@@ -120,7 +163,10 @@ mod tests {
     #[test]
     fn strips_markdown_fences() {
         assert_eq!(clean_markdown_fence("```markdown\n# Hello\n```"), "# Hello");
-        assert_eq!(clean_markdown_fence("  ```md\n# Merhaba\n```  "), "# Merhaba");
+        assert_eq!(
+            clean_markdown_fence("  ```md\n# Merhaba\n```  "),
+            "# Merhaba"
+        );
         assert_eq!(
             clean_markdown_fence("```python\nprint(1)\n```"),
             "```python\nprint(1)\n```"
@@ -136,5 +182,17 @@ mod tests {
         assert_eq!(sanitize_filename("!!!"), "document");
         let long = "a".repeat(80);
         assert_eq!(sanitize_filename(&long).chars().count(), 50);
+    }
+
+    #[test]
+    fn cleans_ai_filenames() {
+        let c = |s: &str| sanitize_filename(&clean_ai_filename(s));
+        assert_eq!(c("MakineOgrenmesi_Giris.pdf"), "MakineOgrenmesi-Giris");
+        assert_eq!(c("\"Rapor Özeti.MD\""), "Rapor-Özeti");
+        assert_eq!(c("Dosya adı: foo bar"), "foo-bar");
+        assert_eq!(c("`Yapay-Zeka.txt`\nAçıklama satırı"), "Yapay-Zeka");
+        assert_eq!(c("\n\n**Ders Notları**\n"), "Ders-Notları");
+        assert_eq!(c("v1.2 Notlar"), "v12-Notlar");
+        assert_eq!(c(""), "document");
     }
 }

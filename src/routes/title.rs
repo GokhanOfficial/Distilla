@@ -1,3 +1,4 @@
+use crate::prompts::sanitize_filename;
 use crate::routes::{json_error, AppState};
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -38,10 +39,15 @@ pub async fn generate(
         .into_response(),
         Err(err) => {
             tracing::warn!("Filename generation failed, using fallback: {}", err);
-            let short_id = &Uuid::new_v4().to_string()[..8];
+            let from_h1 = crate::services::pdf::extract_metadata(&payload.markdown)
+                .title
+                .map(|h| sanitize_filename(&h))
+                .filter(|n| n != "document");
+            let title =
+                from_h1.unwrap_or_else(|| format!("document-{}", &Uuid::new_v4().to_string()[..8]));
             Json(json!({
                 "success": true,
-                "title": format!("document-{}", short_id),
+                "title": title,
                 "fallback": true
             }))
             .into_response()

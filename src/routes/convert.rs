@@ -1,7 +1,7 @@
 use crate::formats::{detect_format, FormatKind, FormatSpec};
 use crate::jobs::JobKind;
 use crate::routes::{json_error, stream_job_events, AppState};
-use crate::services::openai::PreparedInput;
+use crate::services::openai::{BinarySource, PreparedInput};
 use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -38,7 +38,10 @@ impl Drop for TempDirGuard {
 
 /// POST /api/convert/jobs - Single-step streaming multipart upload to isolated temp dir + async job start
 pub async fn start_job(State(state): State<AppState>, mut multipart: Multipart) -> Response {
-    let job_dir = state.config.temp_root.join(format!("job-{}", Uuid::new_v4()));
+    let job_dir = state
+        .config
+        .temp_root
+        .join(format!("job-{}", Uuid::new_v4()));
     if let Err(err) = tokio::fs::create_dir_all(&job_dir).await {
         tracing::error!("Failed to create job temp dir: {}", err);
         return json_error(
@@ -153,11 +156,7 @@ pub async fn start_job(State(state): State<AppState>, mut multipart: Multipart) 
     }
 
     let Some((input_path, filename, spec)) = saved_file else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "No file uploaded",
-            "errors.noFile",
-        );
+        return json_error(StatusCode::BAD_REQUEST, "No file uploaded", "errors.noFile");
     };
 
     let Some(selected_model) = selected_model.filter(|m| !m.trim().is_empty()) else {
@@ -223,6 +222,29 @@ async fn run_conversion_job(
     job_dir: PathBuf,
     cancel_token: CancellationToken,
 ) {
+    // Office/ffmpeg/binary prep is RAM-heavy: take a global permit, released before
+    // the (long, low-memory) AI streaming phase.
+    let heavy_permit = if matches!(spec.kind, FormatKind::Text) {
+        None
+    } else {
+        match state.heavy.clone().try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                state
+                    .jobs
+                    .set_phase(&job_id, "queued", "progress.queued", 5, None)
+                    .await;
+                tokio::select! {
+                    _ = cancel_token.cancelled() => {
+                        state.jobs.cancel(&job_id).await;
+                        return;
+                    }
+                    p = state.heavy.clone().acquire_owned() => p.ok(),
+                }
+            }
+        }
+    };
+
     state
         .jobs
         .set_phase(&job_id, "preparing", "progress.preparing", 10, None)
@@ -250,6 +272,8 @@ async fn run_conversion_job(
             return;
         }
     };
+
+    drop(heavy_permit);
 
     if cancel_token.is_cancelled() {
         state.jobs.cancel(&job_id).await;
@@ -294,6 +318,19 @@ async fn run_conversion_job(
     }
 }
 
+/// Rejects documents/images that would blow up RAM once base64-encoded into the AI request.
+async fn ensure_ai_input_size(state: &AppState, path: &PathBuf) -> anyhow::Result<()> {
+    let size = tokio::fs::metadata(path).await?.len();
+    if size > state.config.ai_max_input_bytes() {
+        return Err(anyhow::anyhow!(
+            "File is too large to send to the AI model ({} MB > {} MB limit, AI_MAX_INPUT_MB)",
+            size / (1024 * 1024),
+            state.config.ai_max_input_mb
+        ));
+    }
+    Ok(())
+}
+
 async fn prepare_input(
     state: &AppState,
     job_id: &str,
@@ -313,23 +350,29 @@ async fn prepare_input(
             })
         }
         FormatKind::Image => {
-            let bytes = tokio::fs::read(input_path).await?;
+            ensure_ai_input_size(state, input_path).await?;
             Ok(PreparedInput::Image {
-                bytes,
+                source: BinarySource::File(input_path.clone()),
                 mime: spec.canonical_mime.to_string(),
             })
         }
         FormatKind::Pdf => {
-            let bytes = tokio::fs::read(input_path).await?;
+            ensure_ai_input_size(state, input_path).await?;
             Ok(PreparedInput::Pdf {
-                bytes,
+                source: BinarySource::File(input_path.clone()),
                 filename: filename.to_string(),
             })
         }
         FormatKind::Office { google_mime } => {
             state
                 .jobs
-                .set_phase(job_id, "office-conversion", "progress.officeConverting", 25, None)
+                .set_phase(
+                    job_id,
+                    "office-conversion",
+                    "progress.officeConverting",
+                    25,
+                    None,
+                )
                 .await;
             let pdf_bytes = state
                 .office
@@ -341,8 +384,16 @@ async fn prepare_input(
                     cancel_token,
                 )
                 .await?;
+            let max = state.config.ai_max_input_bytes();
+            if pdf_bytes.len() as u64 > max {
+                return Err(anyhow::anyhow!(
+                    "Converted PDF is too large for the AI model ({} MB > {} MB limit)",
+                    pdf_bytes.len() as u64 / (1024 * 1024),
+                    state.config.ai_max_input_mb
+                ));
+            }
             Ok(PreparedInput::Pdf {
-                bytes: pdf_bytes,
+                source: BinarySource::Bytes(pdf_bytes),
                 filename: format!("{}.pdf", filename),
             })
         }
@@ -375,9 +426,8 @@ async fn prepare_input(
                 bitrate_kbps = ?prepared_audio.bitrate_kbps,
                 "Audio prepared for AI"
             );
-            let bytes = tokio::fs::read(&prepared_audio.path).await?;
             Ok(PreparedInput::Audio {
-                bytes,
+                source: BinarySource::File(prepared_audio.path.clone()),
                 format: prepared_audio.format,
             })
         }

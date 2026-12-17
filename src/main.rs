@@ -33,7 +33,8 @@ struct FrontendAssets;
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("distilla=info,tower_http=info")),
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("distilla=info,tower_http=info")),
         )
         .init();
 
@@ -51,8 +52,10 @@ async fn main() -> anyhow::Result<()> {
     let openai = OpenAiService::new(config.openai.clone());
     let media = MediaEncoder::new(config.media.clone());
     let office = OfficeConverter::new(config.office.clone());
+    let heavy = Arc::new(tokio::sync::Semaphore::new(config.heavy_max_concurrency));
     let pdf = PdfService::new(
         config.pdf.clone(),
+        heavy.clone(),
         config.app_name.clone(),
         config.app_url.clone(),
         config.temp_root.clone(),
@@ -65,6 +68,7 @@ async fn main() -> anyhow::Result<()> {
         media,
         office,
         pdf,
+        heavy,
     };
 
     let cors = build_cors(&config.cors_origin);
@@ -96,13 +100,18 @@ async fn main() -> anyhow::Result<()> {
             "/api/summarize/jobs/{id}/cancel",
             post(routes::summarize::cancel_job),
         )
+        .layer(DefaultBodyLimit::max(25 * 1024 * 1024));
+
+    // Text-only endpoints: smaller body limit to bound memory.
+    let text_routes = Router::new()
         .route("/api/pdf", post(routes::pdf::generate))
         .route("/api/generate-title", post(routes::title::generate))
-        .layer(DefaultBodyLimit::max(25 * 1024 * 1024));
+        .layer(DefaultBodyLimit::max(5 * 1024 * 1024));
 
     let app = Router::new()
         .merge(upload_route)
         .merge(api_routes)
+        .merge(text_routes)
         .fallback(serve_frontend)
         .with_state(state.clone())
         .layer(CompressionLayer::new())
@@ -148,7 +157,11 @@ async fn serve_frontend(uri: Uri) -> Response {
 
     // Never fall back to index.html for unknown /api/* paths
     if raw_path.starts_with("api/") || raw_path == "api" {
-        return routes::json_error(StatusCode::NOT_FOUND, "Endpoint not found", "errors.notFound");
+        return routes::json_error(
+            StatusCode::NOT_FOUND,
+            "Endpoint not found",
+            "errors.notFound",
+        );
     }
 
     let path = if raw_path.is_empty() {

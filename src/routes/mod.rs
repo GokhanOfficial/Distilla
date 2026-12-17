@@ -29,6 +29,8 @@ pub struct AppState {
     pub media: MediaEncoder,
     pub office: OfficeConverter,
     pub pdf: PdfService,
+    /// Shared permit pool for RAM-heavy work; see AppConfig::heavy_max_concurrency.
+    pub heavy: Arc<tokio::sync::Semaphore>,
 }
 
 pub fn json_error(status: StatusCode, error: impl Into<String>, error_key: &str) -> Response {
