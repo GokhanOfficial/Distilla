@@ -165,8 +165,7 @@ impl JobManager {
         id: &str,
     ) -> Option<(JobSnapshot, broadcast::Receiver<JobEvent>)> {
         let jobs = self.jobs.read().await;
-        jobs.get(id)
-            .map(|e| (e.snapshot.clone(), e.tx.subscribe()))
+        jobs.get(id).map(|e| (e.snapshot.clone(), e.tx.subscribe()))
     }
 
     pub async fn set_phase(
