@@ -64,6 +64,7 @@ export interface JobSnapshot {
   mediaProgress?: MediaProgress | null;
   aiStats?: AiStats | null;
   error?: string | null;
+  errorKey?: string | null;
 }
 
 export interface JobStreamHandlers {
@@ -82,6 +83,7 @@ export interface JobStreamHandlers {
     markdown: string;
     generatedTitle?: string | null;
     error?: string | null;
+    errorKey?: string | null;
   }) => void;
   onError?: (err: string) => void;
 }
@@ -191,6 +193,7 @@ export function subscribeToJob(
           markdown: snap.markdown,
           generatedTitle: snap.generatedTitle,
           error: snap.error,
+          errorKey: snap.errorKey,
         });
         close();
       }

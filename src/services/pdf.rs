@@ -11,6 +11,74 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+const PDF_TIMEOUT: Duration = Duration::from_secs(45);
+const INIT_JS_NAME: &str = "render-init.js";
+
+/// KaTeX / highlight.js bootstrap. Kept in a separate file (not inline) so the CSP can
+/// forbid inline scripts entirely.
+const INIT_JS: &str = r#"(function() {
+  try {
+    if (window.hljs) {
+      document.querySelectorAll('pre code').forEach(function(block) {
+        window.hljs.highlightElement(block);
+      });
+    }
+    if (window.renderMathInElement) {
+      window.renderMathInElement(document.getElementById('doc-root'), {
+        delimiters: [
+          { left: '$$', right: '$$', display: true },
+          { left: '\\[', right: '\\]', display: true },
+          { left: '\\(', right: '\\)', display: false }
+        ],
+        ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'],
+        throwOnError: false,
+        strict: false
+      });
+    }
+  } catch (e) {
+    console.error(e);
+  }
+})();
+"#;
+
+/// Kills the whole Chromium process group when dropped (e.g. the request future is
+/// cancelled), since `kill_on_drop` only kills the group leader.
+struct KillGroupGuard {
+    pid: Option<u32>,
+}
+
+impl KillGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    /// SIGKILLs leftover group members (renderer/zygote) and disarms the guard.
+    /// Call right after the leader is reaped: delaying it widens the window in which
+    /// the pgid could be reused by an unrelated process group.
+    fn kill_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid.take() {
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            self.pid = None;
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for KillGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 #[derive(Embed)]
 #[folder = "assets/pdf/"]
 struct PdfAssets;
@@ -29,11 +97,13 @@ pub struct PdfService {
     app_url: Option<String>,
     temp_root: PathBuf,
     semaphore: Arc<Semaphore>,
+    heavy: Arc<Semaphore>,
 }
 
 impl PdfService {
     pub fn new(
         config: PdfConfig,
+        heavy: Arc<Semaphore>,
         app_name: String,
         app_url: Option<String>,
         temp_root: PathBuf,
@@ -41,6 +111,7 @@ impl PdfService {
         let semaphore = Arc::new(Semaphore::new(config.max_concurrency));
         Self {
             config,
+            heavy,
             app_name,
             app_url,
             temp_root,
@@ -70,6 +141,12 @@ impl PdfService {
             .acquire()
             .await
             .map_err(|_| anyhow!("PDF queue closed"))?;
+        // Lock order: PDF permit, then global heavy permit (convert takes only heavy).
+        let _heavy = self
+            .heavy
+            .acquire()
+            .await
+            .map_err(|_| anyhow!("Heavy-work queue closed"))?;
 
         let render_dir = self.temp_root.join(format!("pdf-{}", Uuid::new_v4()));
         tokio::fs::create_dir_all(&render_dir).await?;
@@ -98,6 +175,7 @@ impl PdfService {
 
         let body_html = render_markdown_to_html(markdown);
         let full_html = build_pdf_html(&body_html);
+        tokio::fs::write(render_dir.join(INIT_JS_NAME), INIT_JS).await?;
 
         let html_path = render_dir.join("document.html");
         let pdf_path = render_dir.join("document.pdf");
@@ -113,6 +191,17 @@ impl PdfService {
             "--disable-setuid-sandbox",
             "--disable-dev-shm-usage",
             "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--disable-default-apps",
+            "--no-first-run",
+            "--mute-audio",
+            // crashpad daemonizes outside our process group; no crash reports needed.
+            "--disable-crash-reporter",
+            "--disable-breakpad",
+            // Network is blocked at the resolver level (defense in depth next to CSP + sanitizer).
+            "--host-resolver-rules=MAP * ~NOTFOUND",
+            "--js-flags=--max-old-space-size=512",
             "--no-pdf-header-footer",
             "--virtual-time-budget=5000",
             &format!("--print-to-pdf={}", pdf_path.display()),
@@ -120,18 +209,74 @@ impl PdfService {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-        let output = tokio::time::timeout(Duration::from_secs(45), cmd.output())
-            .await
-            .map_err(|_| anyhow!("PDF generation timed out"))?
+        // Own process group so the whole Chromium tree (renderer/gpu/zygote) can be killed.
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+
+        let mut child = cmd
+            .spawn()
             .context("Failed to execute Chromium for PDF generation")?;
+        // SIGKILLs the whole group if this future is dropped mid-render (client disconnect).
+        let mut group_guard = KillGroupGuard::new(child.id());
 
-        if !output.status.success() || !pdf_path.exists() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr_task = child.stderr.take().map(|mut stderr| {
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut tail: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    tail.extend_from_slice(&buf[..n]);
+                    if tail.len() > 2048 {
+                        let cut = tail.len() - 2048;
+                        tail.drain(..cut);
+                    }
+                }
+                String::from_utf8_lossy(&tail).into_owned()
+            })
+        });
+
+        let status = tokio::select! {
+            res = child.wait() => {
+                group_guard.kill_now();
+                res.context("Failed to wait for Chromium")?
+            }
+            _ = tokio::time::sleep(PDF_TIMEOUT) => {
+                // Kill the whole group before returning so the semaphore permit and
+                // render_dir are only released once Chromium is really gone.
+                crate::services::media::kill_child_group(&mut child).await;
+                group_guard.disarm();
+                if let Some(task) = stderr_task {
+                    task.abort();
+                }
+                return Err(anyhow!("PDF generation timed out"));
+            }
+        };
+
+        let stderr_text = match stderr_task {
+            Some(task) => match tokio::time::timeout(Duration::from_secs(1), task).await {
+                Ok(Ok(text)) => text,
+                _ => String::new(),
+            },
+            None => String::new(),
+        };
+
+        if !status.success() || !pdf_path.exists() {
+            let chars: Vec<char> = stderr_text.chars().collect();
+            let start = chars.len().saturating_sub(400);
             return Err(anyhow!(
                 "Chromium PDF generation failed: {}",
-                stderr.chars().take(400).collect::<String>()
+                chars[start..].iter().collect::<String>()
             ));
         }
 
@@ -173,7 +318,73 @@ pub fn render_markdown_to_html(markdown: &str) -> String {
 
     let mut html_output = String::with_capacity(markdown.len() * 2);
     html::push_html(&mut html_output, parser);
-    html_output
+    sanitize_html(&html_output)
+}
+
+/// Allowlist-sanitizes the rendered HTML. pulldown-cmark passes raw HTML through and
+/// Chromium runs with `--no-sandbox` on a file:// origin, so this is a security boundary.
+///
+/// Images are limited to `data:image/` URIs (no network, no file://); links to
+/// http(s)/mailto. `class` is only kept on code/span/div and only for `language-*`,
+/// `math-inline`, `math-display` and `hljs`-style safe tokens.
+fn sanitize_html(input: &str) -> String {
+    use std::borrow::Cow;
+    use std::collections::HashSet;
+
+    let mut builder = ammonia::Builder::default();
+    builder
+        .add_tags(["input", "span", "div", "del", "sup", "sub"])
+        .add_tag_attributes("th", ["align", "style"])
+        .add_tag_attributes("td", ["align", "style"])
+        .add_tag_attributes("code", ["class"])
+        .add_tag_attributes("span", ["class"])
+        .add_tag_attributes("div", ["class"])
+        .add_tag_attributes("input", ["type", "disabled", "checked"])
+        .add_tag_attributes("img", ["src", "alt", "title"])
+        // "data" is needed for img src; non-image uses are rejected in attribute_filter.
+        .url_schemes(HashSet::from(["http", "https", "mailto", "data"]))
+        .url_relative(ammonia::UrlRelative::Deny)
+        .attribute_filter(|element, attribute, value| {
+            let keep = match (element, attribute) {
+                ("a", "href") => {
+                    let v = value.trim_start().to_ascii_lowercase();
+                    v.starts_with("http://")
+                        || v.starts_with("https://")
+                        || v.starts_with("mailto:")
+                        || v.starts_with('#')
+                }
+                ("img", "src") => {
+                    let v = value.trim_start().to_ascii_lowercase();
+                    v.starts_with("data:image/") && !v.starts_with("data:image/svg")
+                }
+                // pulldown-cmark emits column alignment as an inline style; only that exact form.
+                ("th" | "td", "style") => matches!(
+                    value.trim(),
+                    "text-align: left" | "text-align: center" | "text-align: right"
+                ),
+                ("input", "type") => value.eq_ignore_ascii_case("checkbox"),
+                (_, "class") => {
+                    return Some(Cow::Owned(
+                        value
+                            .split_whitespace()
+                            .filter(|c| {
+                                matches!(*c, "math-inline" | "math-display")
+                                    || (c.starts_with("language-")
+                                        && c.chars().all(|ch| {
+                                            ch.is_ascii_alphanumeric()
+                                                || matches!(ch, '-' | '_' | '+' | '#' | '.')
+                                        }))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ))
+                    .filter(|v: &Cow<str>| !v.is_empty());
+                }
+                _ => true,
+            };
+            keep.then_some(Cow::Borrowed(value))
+        });
+    builder.clean(input).to_string()
 }
 
 fn escape_html(input: &str) -> String {
@@ -196,6 +407,7 @@ fn build_pdf_html(body_html: &str) -> String {
 <html lang="tr">
 <head>
 <meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file:; style-src file: 'unsafe-inline'; font-src file: data:; img-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <link rel="stylesheet" href="katex.min.css">
 <link rel="stylesheet" href="github.min.css">
 <style>
@@ -318,31 +530,7 @@ hr {{
 <script src="highlight.min.js"></script>
 <script src="katex.min.js"></script>
 <script src="auto-render.min.js"></script>
-<script>
-(function() {{
-  try {{
-    if (window.hljs) {{
-      document.querySelectorAll('pre code').forEach(function(block) {{
-        window.hljs.highlightElement(block);
-      }});
-    }}
-    if (window.renderMathInElement) {{
-      window.renderMathInElement(document.getElementById('doc-root'), {{
-        delimiters: [
-          {{ left: '$$', right: '$$', display: true }},
-          {{ left: '\\[', right: '\\]', display: true }},
-          {{ left: '\\(', right: '\\)', display: false }}
-        ],
-        ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'],
-        throwOnError: false,
-        strict: false
-      }});
-    }}
-  }} catch (e) {{
-    console.error(e);
-  }}
-}})();
-</script>
+<script src="render-init.js"></script>
 </body>
 </html>"#,
         body = body_html
@@ -448,6 +636,43 @@ mod tests {
         assert!(html.contains(r#"<div class="math-display">\[E = mc^2\]</div>"#));
         assert!(html.contains("echo $HOME"));
         assert!(!html.contains(r#"\(HOME"#));
+    }
+
+    #[test]
+    fn strips_dangerous_html() {
+        let md = "<script>alert(1)</script>\n\n<iframe src=\"file:///etc/passwd\"></iframe>\n\n<img src=x onerror=alert(1)>\n\n<a href=\"javascript:alert(1)\">x</a>\n\n<img src=\"http://internal/\">\n\n<p style=\"x\" onclick=\"y\">p</p>\n\n<object data=\"a\"></object><link rel=stylesheet href=http://a><form action=x></form>";
+        let html = render_markdown_to_html(md).to_lowercase();
+        for bad in [
+            "<script",
+            "alert(1)",
+            "<iframe",
+            "file://",
+            "onerror",
+            "javascript:",
+            "http://internal",
+            "onclick",
+            "style=",
+            "<object",
+            "<link",
+            "<form",
+        ] {
+            assert!(!html.contains(bad), "{bad} survived: {html}");
+        }
+    }
+
+    #[test]
+    fn keeps_markdown_features() {
+        let md = "| a | b |\n|:-:|--:|\n| 1 | 2 |\n\n- [x] done\n- [ ] todo\n\n```rust\nfn main() {}\n```\n\n~~gone~~ [l](https://example.com) ![i](data:image/png;base64,AAAA)\n\n$a^2$\n";
+        let html = render_markdown_to_html(md);
+        assert!(html.contains("<table>"));
+        assert!(html.contains("text-align: center") && html.contains("text-align: right"));
+        assert!(html.contains("type=\"checkbox\""));
+        assert!(html.contains("checked"));
+        assert!(html.contains(r#"class="language-rust""#));
+        assert!(html.contains("<del>gone</del>"));
+        assert!(html.contains("https://example.com"));
+        assert!(html.contains("data:image/png;base64,AAAA"));
+        assert!(html.contains(r#"<span class="math-inline">\(a^2\)</span>"#));
     }
 
     #[test]

@@ -173,9 +173,7 @@ impl MediaEncoder {
         }
 
         if !self.is_ffmpeg_available() {
-            return Err(anyhow!(
-                "FFmpeg is not installed or FFMPEG_PATH is invalid"
-            ));
+            return Err(anyhow!("FFmpeg is not installed or FFMPEG_PATH is invalid"));
         }
         if !self.is_ffprobe_available() {
             return Err(anyhow!(
@@ -186,7 +184,8 @@ impl MediaEncoder {
         let info = self.probe(input_path).await?;
         self.ensure_fits_minimum_bitrate(info.duration_seconds)?;
 
-        let mut bitrate = self.calculate_bitrate(info.duration_seconds, self.target_output_bytes())?;
+        let mut bitrate =
+            self.calculate_bitrate(info.duration_seconds, self.target_output_bytes())?;
         let mut last_output: Option<PathBuf> = None;
 
         for attempt in 1u8..=3u8 {
@@ -264,34 +263,30 @@ impl MediaEncoder {
     {
         let channels = if bitrate_kbps <= 48 { "1" } else { "2" };
         let mut cmd = Command::new(&self.config.ffmpeg_path);
-        cmd.args([
-            "-hide_banner",
-            "-y",
-            "-i",
-        ])
-        .arg(input_path)
-        .args([
-            "-vn",
-            "-map",
-            "0:a:0",
-            "-codec:a",
-            "libmp3lame",
-            "-b:a",
-            &format!("{}k", bitrate_kbps),
-            "-ar",
-            &self.config.output_sample_rate.to_string(),
-            "-ac",
-            channels,
-            "-f",
-            "mp3",
-            "-progress",
-            "pipe:2",
-            "-nostats",
-        ])
-        .arg(output_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        cmd.args(["-hide_banner", "-y", "-i"])
+            .arg(input_path)
+            .args([
+                "-vn",
+                "-map",
+                "0:a:0",
+                "-codec:a",
+                "libmp3lame",
+                "-b:a",
+                &format!("{}k", bitrate_kbps),
+                "-ar",
+                &self.config.output_sample_rate.to_string(),
+                "-ac",
+                channels,
+                "-f",
+                "mp3",
+                "-progress",
+                "pipe:2",
+                "-nostats",
+            ])
+            .arg(output_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
 
         // Start FFmpeg in its own process group so cancel kills cleanly
         #[cfg(unix)]
@@ -436,12 +431,20 @@ mod tests {
     fn calculates_clamped_bitrate() {
         let enc = test_encoder();
         // Short 60s clip -> clamped to 320 kbps
-        assert_eq!(enc.calculate_bitrate(60.0, enc.target_output_bytes()).unwrap(), 320);
+        assert_eq!(
+            enc.calculate_bitrate(60.0, enc.target_output_bytes())
+                .unwrap(),
+            320
+        );
         // 2 hours (7200s) -> ~104 kbps
-        let kbps = enc.calculate_bitrate(7200.0, enc.target_output_bytes()).unwrap();
+        let kbps = enc
+            .calculate_bitrate(7200.0, enc.target_output_bytes())
+            .unwrap();
         assert!((95..=115).contains(&kbps));
         // Zero duration fails
-        assert!(enc.calculate_bitrate(0.0, enc.target_output_bytes()).is_err());
+        assert!(enc
+            .calculate_bitrate(0.0, enc.target_output_bytes())
+            .is_err());
     }
 
     #[test]

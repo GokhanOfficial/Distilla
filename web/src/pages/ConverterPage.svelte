@@ -207,7 +207,10 @@
           } else if (done.status === 'cancelled') {
             toasts.show(i18n.t('toast.conversionCancelled'), 'info');
           } else {
-            toasts.show(done.error || i18n.t('progress.failed'), 'error');
+            toasts.show(
+              done.errorKey ? i18n.t(done.errorKey) : done.error || i18n.t('progress.failed'),
+              'error'
+            );
           }
         },
         onError(err) {

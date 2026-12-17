@@ -412,7 +412,10 @@ mod tests {
 
     #[test]
     fn detects_mime_and_extension_fallback() {
-        assert_eq!(detect_format("notes.md", "").unwrap().kind, FormatKind::Text);
+        assert_eq!(
+            detect_format("notes.md", "").unwrap().kind,
+            FormatKind::Text
+        );
         assert_eq!(
             detect_format("notes.md", "text/plain").unwrap().name,
             "Markdown"

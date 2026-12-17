@@ -33,6 +33,7 @@ RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
+        tini \
         curl \
         chromium \
         ffmpeg \
@@ -55,4 +56,6 @@ EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -sf "http://127.0.0.1:${PORT:-3000}/api/health" > /dev/null || exit 1
 
-ENTRYPOINT ["/usr/local/bin/distilla"]
+# tini is PID 1: reaps orphaned Chromium helpers (crashpad/zygote) that would
+# otherwise pile up as zombies, and forwards signals to distilla.
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/distilla"]

@@ -89,10 +89,7 @@ pub async fn start_job(
                     }
                 };
 
-                task_state
-                    .jobs
-                    .complete(&task_job_id, summary, title)
-                    .await;
+                task_state.jobs.complete(&task_job_id, summary, title).await;
             }
             Err(err) => {
                 if cancel_token.is_cancelled() {

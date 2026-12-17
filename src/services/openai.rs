@@ -1,7 +1,7 @@
 use crate::config::{OpenAiConfig, PdfInputMode};
 use crate::prompts::{
-    clean_markdown_fence, sanitize_filename, DOCUMENT_PROMPT, FILENAME_PROMPT, MEDIA_PROMPT,
-    SUMMARIZE_PROMPT,
+    clean_ai_filename, clean_markdown_fence, sanitize_filename, DOCUMENT_PROMPT, FILENAME_PROMPT,
+    MEDIA_PROMPT, SUMMARIZE_PROMPT,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -10,16 +10,41 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::future::Future;
+use std::path::PathBuf;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
+
+/// Binary payload for the AI request. `File` is streamed from disk and base64-encoded
+/// on the fly, so memory stays O(chunk) regardless of file size.
+#[derive(Debug)]
+pub enum BinarySource {
+    File(PathBuf),
+    Bytes(Vec<u8>),
+}
 
 #[derive(Debug)]
 pub enum PreparedInput {
-    Text { content: String, filename: String },
-    Image { bytes: Vec<u8>, mime: String },
-    Pdf { bytes: Vec<u8>, filename: String },
-    Audio { bytes: Vec<u8>, format: String },
+    Text {
+        content: String,
+        filename: String,
+    },
+    Image {
+        source: BinarySource,
+        mime: String,
+    },
+    Pdf {
+        source: BinarySource,
+        filename: String,
+    },
+    Audio {
+        source: BinarySource,
+        format: String,
+    },
 }
+
+/// Raw bytes per base64 chunk; a multiple of 3 so no padding appears mid-stream.
+const B64_CHUNK_RAW: usize = 3 * 64 * 1024;
 
 #[derive(Clone)]
 pub struct OpenAiService {
@@ -55,6 +80,11 @@ impl OpenAiService {
             return Err(anyhow!("OPENAI_API_KEY is not configured"));
         }
 
+        // The binary data is never put into the JSON tree: a unique token marks its
+        // place, and the request body is streamed as prefix + base64(file) + suffix.
+        let token = format!("__distilla_bin_{}__", uuid::Uuid::new_v4().simple());
+        let mut binary: Option<BinarySource> = None;
+
         let (content_parts, is_media) = match input {
             PreparedInput::Text { content, filename } => (
                 vec![json!({
@@ -66,89 +96,75 @@ impl OpenAiService {
                 })],
                 false,
             ),
-            PreparedInput::Image { bytes, mime } => {
-                let encoded = BASE64.encode(&bytes);
+            PreparedInput::Image { source, mime } => {
+                binary = Some(source);
+                let url = format!("data:{};base64,{}", mime, token);
                 (
                     vec![
-                        json!({
-                            "type": "image_url",
-                            "image_url": {
-                                "url": format!("data:{};base64,{}", mime, encoded)
-                            }
-                        }),
-                        json!({
-                            "type": "text",
-                            "text": DOCUMENT_PROMPT
-                        }),
+                        json!({ "type": "image_url", "image_url": { "url": url } }),
+                        json!({ "type": "text", "text": DOCUMENT_PROMPT }),
                     ],
                     false,
                 )
             }
-            PreparedInput::Pdf { bytes, filename } => {
-                let encoded = BASE64.encode(&bytes);
-                let data_uri = format!("data:application/pdf;base64,{}", encoded);
+            PreparedInput::Pdf { source, filename } => {
+                binary = Some(source);
+                let data_uri = format!("data:application/pdf;base64,{}", token);
                 let pdf_part = match self.config.pdf_input_mode {
                     PdfInputMode::File => json!({
                         "type": "file",
-                        "file": {
-                            "filename": filename,
-                            "file_data": data_uri
-                        }
+                        "file": { "filename": filename, "file_data": data_uri }
                     }),
-                    PdfInputMode::ImageUrl => json!({
-                        "type": "image_url",
-                        "image_url": {
-                            "url": data_uri
-                        }
-                    }),
+                    PdfInputMode::ImageUrl => {
+                        json!({ "type": "image_url", "image_url": { "url": data_uri } })
+                    }
                 };
                 (
-                    vec![
-                        pdf_part,
-                        json!({
-                            "type": "text",
-                            "text": DOCUMENT_PROMPT
-                        }),
-                    ],
+                    vec![pdf_part, json!({ "type": "text", "text": DOCUMENT_PROMPT })],
                     false,
                 )
             }
-            PreparedInput::Audio { bytes, format } => {
-                let encoded = BASE64.encode(&bytes);
+            PreparedInput::Audio { source, format } => {
+                binary = Some(source);
                 (
                     vec![
                         json!({
                             "type": "input_audio",
-                            "input_audio": {
-                                "data": encoded,
-                                "format": format
-                            }
+                            "input_audio": { "data": token, "format": format }
                         }),
-                        json!({
-                            "type": "text",
-                            "text": MEDIA_PROMPT
-                        }),
+                        json!({ "type": "text", "text": MEDIA_PROMPT }),
                     ],
                     true,
                 )
             }
         };
 
-        let payload = json!({
+        let mut payload = json!({
             "model": model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": content_parts
-                }
-            ],
+            "messages": [{ "role": "user", "content": null }],
             "stream": true,
             "temperature": if is_media { 0.15 } else { 0.1 },
             "top_p": 0.95
         });
+        set_value(
+            &mut payload,
+            "/messages/0/content",
+            Value::Array(content_parts),
+        );
+
+        let json_bytes = serde_json::to_vec(&payload).context("Failed to serialize AI request")?;
+        drop(payload);
+
+        let (body, content_length) = match binary {
+            None => {
+                let len = json_bytes.len() as u64;
+                (reqwest::Body::from(json_bytes), len)
+            }
+            Some(source) => build_streamed_body(json_bytes, token.as_bytes(), source).await?,
+        };
 
         let raw = self
-            .stream_chat_completion(payload, cancel_token, on_chunk)
+            .stream_chat_completion(body, content_length, cancel_token, on_chunk)
             .await?;
         Ok(clean_markdown_fence(&raw))
     }
@@ -180,9 +196,12 @@ impl OpenAiService {
             "temperature": 0.3,
             "top_p": 0.95
         });
+        let json_bytes = serde_json::to_vec(&payload).context("Failed to serialize AI request")?;
+        drop(payload);
+        let len = json_bytes.len() as u64;
 
         let raw = self
-            .stream_chat_completion(payload, cancel_token, on_chunk)
+            .stream_chat_completion(reqwest::Body::from(json_bytes), len, cancel_token, on_chunk)
             .await?;
         Ok(clean_markdown_fence(&raw))
     }
@@ -217,7 +236,9 @@ impl OpenAiService {
                 }
             ],
             "temperature": 0.3,
-            "max_tokens": 100,
+            // Reasoning models spend tokens on thinking; keep room for the answer.
+            "max_tokens": 8192,
+            "reasoning_effort": "low",
             "top_p": 0.8
         });
 
@@ -243,17 +264,37 @@ impl OpenAiService {
             return Err(anyhow!("AI API error: {}", msg));
         }
 
+        let finish_reason = body
+            .pointer("/choices/0/finish_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
         let text = body
             .pointer("/choices/0/message/content")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("Empty filename response from AI"))?;
+            .unwrap_or("");
 
-        Ok(sanitize_filename(text))
+        if text.trim().is_empty() {
+            return Err(anyhow!(
+                "AI returned empty filename (finish_reason: {})",
+                finish_reason
+            ));
+        }
+
+        let name = sanitize_filename(&clean_ai_filename(text));
+        if name == "document" {
+            return Err(anyhow!(
+                "AI filename unusable after sanitizing (finish_reason: {}, raw: {:?})",
+                finish_reason,
+                text.chars().take(80).collect::<String>()
+            ));
+        }
+        Ok(name)
     }
 
     async fn stream_chat_completion<F, Fut>(
         &self,
-        payload: Value,
+        body: reqwest::Body,
+        content_length: u64,
         cancel_token: CancellationToken,
         mut on_chunk: F,
     ) -> Result<String>
@@ -268,7 +309,10 @@ impl OpenAiService {
             .post(&url)
             .bearer_auth(&self.config.api_key)
             .header("Accept", "text/event-stream")
-            .json(&payload)
+            .header("Content-Type", "application/json")
+            // Explicit length: some proxies reject chunked uploads.
+            .header("Content-Length", content_length)
+            .body(body)
             .send();
 
         let response = tokio::select! {
@@ -358,6 +402,102 @@ impl OpenAiService {
     }
 }
 
+/// Splits the serialized JSON at `token` and returns a body that streams
+/// `prefix + base64(source) + suffix`, plus its exact length.
+async fn build_streamed_body(
+    json_bytes: Vec<u8>,
+    token: &[u8],
+    source: BinarySource,
+) -> Result<(reqwest::Body, u64)> {
+    let pos = find_subslice(&json_bytes, token)
+        .ok_or_else(|| anyhow!("internal: binary placeholder missing from AI request"))?;
+    let prefix = bytes::Bytes::copy_from_slice(&json_bytes[..pos]);
+    let suffix = bytes::Bytes::copy_from_slice(&json_bytes[pos + token.len()..]);
+    drop(json_bytes);
+
+    let raw_len = match &source {
+        BinarySource::File(path) => tokio::fs::metadata(path)
+            .await
+            .with_context(|| format!("Failed to stat {}", path.display()))?
+            .len(),
+        BinarySource::Bytes(b) => b.len() as u64,
+    };
+    let total = prefix.len() as u64 + base64_len(raw_len) + suffix.len() as u64;
+
+    let middle: futures_util::stream::BoxStream<'static, std::io::Result<bytes::Bytes>> =
+        match source {
+            BinarySource::Bytes(b) => {
+                let encoded = BASE64.encode(&b);
+                drop(b);
+                futures_util::stream::once(async move { Ok(bytes::Bytes::from(encoded)) }).boxed()
+            }
+            BinarySource::File(path) => {
+                let file = tokio::fs::File::open(&path)
+                    .await
+                    .with_context(|| format!("Failed to open {}", path.display()))?;
+                base64_file_stream(file, raw_len).boxed()
+            }
+        };
+
+    let stream = futures_util::stream::once(async move { Ok(prefix) })
+        .chain(middle)
+        .chain(futures_util::stream::once(async move { Ok(suffix) }));
+    Ok((reqwest::Body::wrap_stream(stream), total))
+}
+
+/// Reads `file` in B64_CHUNK_RAW blocks and yields base64 text. Fails if the file
+/// length differs from `expected_len` (the declared Content-Length would be wrong).
+fn base64_file_stream(
+    file: tokio::fs::File,
+    expected_len: u64,
+) -> impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static {
+    futures_util::stream::try_unfold(
+        (file, 0u64, false),
+        move |(mut file, read, done)| async move {
+            if done {
+                return Ok(None);
+            }
+            let mut buf = vec![0u8; B64_CHUNK_RAW];
+            let mut filled = 0;
+            while filled < buf.len() {
+                let n = file.read(&mut buf[filled..]).await?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            let read = read + filled as u64;
+            let eof = filled < buf.len();
+            if eof && read != expected_len {
+                return Err(std::io::Error::other(format!(
+                    "file size changed while streaming ({} != {})",
+                    read, expected_len
+                )));
+            }
+            if filled == 0 {
+                return Ok(None);
+            }
+            let encoded = BASE64.encode(&buf[..filled]);
+            Ok(Some((bytes::Bytes::from(encoded), (file, read, eof))))
+        },
+    )
+}
+
+fn base64_len(raw: u64) -> u64 {
+    raw.div_ceil(3) * 4
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Replaces the value at JSON pointer `ptr` by move (no clone).
+fn set_value(target: &mut Value, ptr: &str, value: Value) {
+    if let Some(slot) = target.pointer_mut(ptr) {
+        *slot = value;
+    }
+}
+
 fn extract_api_error(val: &Value) -> Option<String> {
     val.pointer("/error/message")
         .and_then(|v| v.as_str())
@@ -379,6 +519,48 @@ fn sample_markdown(markdown: &str, edge_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn streams_file_as_exact_base64() {
+        let dir = std::env::temp_dir().join(format!("distilla-b64-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        // Spans several chunks and ends on a non-multiple of 3.
+        let data: Vec<u8> = (0..(B64_CHUNK_RAW * 2 + 7))
+            .map(|i| (i * 31 % 251) as u8)
+            .collect();
+        let path = dir.join("in.bin");
+        tokio::fs::write(&path, &data).await.unwrap();
+
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let chunks: Vec<_> = base64_file_stream(file, data.len() as u64)
+            .collect::<Vec<_>>()
+            .await;
+        let joined: Vec<u8> = chunks
+            .into_iter()
+            .flat_map(|c| c.unwrap().to_vec())
+            .collect();
+        assert_eq!(joined, BASE64.encode(&data).into_bytes());
+        assert_eq!(joined.len() as u64, base64_len(data.len() as u64));
+
+        // A wrong expected length must fail rather than send a bad Content-Length.
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let results: Vec<_> = base64_file_stream(file, data.len() as u64 + 1)
+            .collect::<Vec<_>>()
+            .await;
+        assert!(results.iter().any(|r| r.is_err()));
+
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[test]
+    fn finds_placeholder_in_serialized_json() {
+        let token = "__distilla_bin_abc__";
+        let v = json!({ "url": format!("data:application/pdf;base64,{}", token) });
+        let bytes = serde_json::to_vec(&v).unwrap();
+        let pos = find_subslice(&bytes, token.as_bytes()).unwrap();
+        assert_eq!(&bytes[..pos], br#"{"url":"data:application/pdf;base64,"#);
+        assert_eq!(&bytes[pos + token.len()..], br#""}"#);
+    }
 
     #[test]
     fn samples_unicode_safely() {

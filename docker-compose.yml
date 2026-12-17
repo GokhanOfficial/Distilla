@@ -3,6 +3,8 @@ services:
     image: gokhanofficial/distilla:latest
     container_name: distilla
     restart: unless-stopped
+    mem_limit: 1536m
+    memswap_limit: 1536m
     env_file:
       - .env
     environment:

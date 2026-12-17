@@ -74,6 +74,9 @@ pub struct AppConfig {
     pub app_url: Option<String>,
     pub cors_origin: String,
     pub max_upload_size_mb: u64,
+    pub ai_max_input_mb: u64,
+    /// Global cap on RAM-heavy work (Chromium, LibreOffice, ffmpeg, AI input prep).
+    pub heavy_max_concurrency: usize,
     pub openai: OpenAiConfig,
     pub media: MediaConfig,
     pub office: OfficeConfig,
@@ -94,6 +97,8 @@ impl AppConfig {
             .or_else(|| env_u64_opt("MAX_FILE_SIZE"))
             .unwrap_or(1024)
             .max(1);
+        let ai_max_input_mb = env_u64_opt("AI_MAX_INPUT_MB").unwrap_or(30).max(1);
+        let heavy_max_concurrency = (env_u64("HEAVY_MAX_CONCURRENCY", 2) as usize).max(1);
 
         let api_key = env_string("OPENAI_API_KEY").unwrap_or_default();
         let base_url = env_string("OPENAI_BASE_URL")
@@ -157,6 +162,8 @@ impl AppConfig {
             app_url,
             cors_origin,
             max_upload_size_mb,
+            ai_max_input_mb,
+            heavy_max_concurrency,
             openai: OpenAiConfig {
                 api_key,
                 base_url,
@@ -176,6 +183,10 @@ impl AppConfig {
 
     pub fn max_upload_bytes(&self) -> u64 {
         self.max_upload_size_mb * 1024 * 1024
+    }
+
+    pub fn ai_max_input_bytes(&self) -> u64 {
+        self.ai_max_input_mb * 1024 * 1024
     }
 }
 
@@ -347,7 +358,9 @@ mod tests {
         assert_eq!(format_model_label("gpt-4o"), "Gpt 4o");
         assert_eq!(format_model_label("gpt-6.2-sol"), "Gpt 6.2 Sol");
 
-        let models = parse_models(Some("gemini-2.5-flash, gemini-4-hydrogen, gpt-4o, gpt-6.2-sol"));
+        let models = parse_models(Some(
+            "gemini-2.5-flash, gemini-4-hydrogen, gpt-4o, gpt-6.2-sol",
+        ));
         assert_eq!(models.len(), 4);
         assert_eq!(models[0].id, "gemini-2.5-flash");
         assert_eq!(models[0].label, "Gemini 2.5 Flash");

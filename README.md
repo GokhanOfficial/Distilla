@@ -76,7 +76,7 @@ The final Docker image contains **only** the compiled Rust binary plus Chromium,
 
 ## Environment Variables
 
-See [`.env.example`](.env.example) for all options, including `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CONVERT_MODELS`, `CONVERT_DEFAULT_MODEL`, `SUMMARIZE_MODELS`, `SUMMARIZE_DEFAULT_MODEL`, `FILENAME_MODEL`, `PDF_INPUT_MODE`, `MAX_UPLOAD_SIZE_MB`, `MEDIA_*`, `LIBREOFFICE_PATH`, `CHROMIUM_PATH`, and `PDF_MAX_CONCURRENCY`.
+See [`.env.example`](.env.example) for all options, including `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CONVERT_MODELS`, `CONVERT_DEFAULT_MODEL`, `SUMMARIZE_MODELS`, `SUMMARIZE_DEFAULT_MODEL`, `FILENAME_MODEL`, `PDF_INPUT_MODE`, `MAX_UPLOAD_SIZE_MB`, `AI_MAX_INPUT_MB`, `MEDIA_*`, `LIBREOFFICE_PATH`, `CHROMIUM_PATH`, `PDF_MAX_CONCURRENCY`, and `HEAVY_MAX_CONCURRENCY`.
 
 ## License
 

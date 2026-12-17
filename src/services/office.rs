@@ -89,13 +89,23 @@ impl OfficeConverter {
         tokio::fs::create_dir_all(&out_dir).await?;
 
         let mut cmd = Command::new(&self.config.libreoffice_path);
-        cmd.arg(format!("-env:UserInstallation=file://{}", profile_dir.display()))
-            .args(["--headless", "--norestore", "--nolockcheck", "--convert-to", "pdf", "--outdir"])
-            .arg(&out_dir)
-            .arg(input_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.arg(format!(
+            "-env:UserInstallation=file://{}",
+            profile_dir.display()
+        ))
+        .args([
+            "--headless",
+            "--norestore",
+            "--nolockcheck",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+        ])
+        .arg(&out_dir)
+        .arg(input_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
         #[cfg(unix)]
         unsafe {

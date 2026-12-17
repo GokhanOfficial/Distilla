@@ -12,10 +12,7 @@ pub struct PdfRequest {
     pub filename: Option<String>,
 }
 
-pub async fn generate(
-    State(state): State<AppState>,
-    Json(payload): Json<PdfRequest>,
-) -> Response {
+pub async fn generate(State(state): State<AppState>, Json(payload): Json<PdfRequest>) -> Response {
     if payload.markdown.trim().is_empty() {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -33,7 +30,13 @@ pub async fn generate(
         Ok(pdf_bytes) => {
             let ascii_fallback: String = pdf_filename
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .collect();
             let encoded = percent_encode_utf8(&pdf_filename);
             let disposition = format!(
