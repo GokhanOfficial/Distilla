@@ -196,6 +196,9 @@ impl PdfService {
             "--disable-default-apps",
             "--no-first-run",
             "--mute-audio",
+            // crashpad daemonizes outside our process group; no crash reports needed.
+            "--disable-crash-reporter",
+            "--disable-breakpad",
             // Network is blocked at the resolver level (defense in depth next to CSP + sanitizer).
             "--host-resolver-rules=MAP * ~NOTFOUND",
             "--js-flags=--max-old-space-size=512",
