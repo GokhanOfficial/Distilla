@@ -63,6 +63,8 @@ pub struct JobSnapshot {
     pub media_progress: Option<MediaProgress>,
     pub ai_stats: Option<AiStats>,
     pub error: Option<String>,
+    /// i18n key for `error` when the frontend can localize it.
+    pub error_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,6 +92,8 @@ pub enum JobEvent {
         #[serde(rename = "generatedTitle")]
         generated_title: Option<String>,
         error: Option<String>,
+        #[serde(rename = "errorKey")]
+        error_key: Option<String>,
     },
 }
 
@@ -137,6 +141,7 @@ impl JobManager {
             media_progress: None,
             ai_stats: None,
             error: None,
+            error_key: None,
         };
 
         let entry = JobEntry {
@@ -259,10 +264,15 @@ impl JobManager {
             markdown: final_markdown,
             generated_title,
             error: None,
+            error_key: None,
         });
     }
 
     pub async fn fail(&self, id: &str, error_msg: String) {
+        self.fail_with_key(id, error_msg, None).await;
+    }
+
+    pub async fn fail_with_key(&self, id: &str, error_msg: String, error_key: Option<&str>) {
         let mut jobs = self.jobs.write().await;
         let Some(entry) = jobs.get_mut(id) else {
             return;
@@ -275,6 +285,7 @@ impl JobManager {
         entry.snapshot.message_key = "progress.failed".to_string();
         entry.snapshot.media_progress = None;
         entry.snapshot.error = Some(error_msg.clone());
+        entry.snapshot.error_key = error_key.map(str::to_string);
         entry.completed_at = Some(Instant::now());
 
         let _ = entry.tx.send(JobEvent::Done {
@@ -282,6 +293,7 @@ impl JobManager {
             markdown: entry.snapshot.markdown.clone(),
             generated_title: None,
             error: Some(error_msg),
+            error_key: error_key.map(str::to_string),
         });
     }
 
@@ -302,6 +314,7 @@ impl JobManager {
                 markdown: entry.snapshot.markdown.clone(),
                 generated_title: None,
                 error: Some("Cancelled".to_string()),
+                error_key: None,
             });
         }
         Some(entry.snapshot.clone())

@@ -267,7 +267,11 @@ async fn run_conversion_job(
                 state.jobs.cancel(&job_id).await;
             } else {
                 tracing::error!(job_id = %job_id, "Preparation failed: {}", err);
-                state.jobs.fail(&job_id, err.to_string()).await;
+                let key = err.downcast_ref::<KeyedError>().map(|e| e.key);
+                state
+                    .jobs
+                    .fail_with_key(&job_id, err.to_string(), key)
+                    .await;
             }
             return;
         }
@@ -318,15 +322,38 @@ async fn run_conversion_job(
     }
 }
 
-/// Rejects documents/images that would blow up RAM once base64-encoded into the AI request.
+/// An error the frontend can localize via `key`.
+#[derive(Debug)]
+struct KeyedError {
+    key: &'static str,
+    msg: String,
+}
+
+impl std::fmt::Display for KeyedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for KeyedError {}
+
+fn ai_input_too_large(size: u64, limit_mb: u64) -> anyhow::Error {
+    KeyedError {
+        key: "errors.aiInputTooLarge",
+        msg: format!(
+            "File is too large to send to the AI model ({} MB > {} MB limit, AI_MAX_INPUT_MB)",
+            size / (1024 * 1024),
+            limit_mb
+        ),
+    }
+    .into()
+}
+
+/// Rejects documents/images larger than AI_MAX_INPUT_MB before they are sent to the model.
 async fn ensure_ai_input_size(state: &AppState, path: &PathBuf) -> anyhow::Result<()> {
     let size = tokio::fs::metadata(path).await?.len();
     if size > state.config.ai_max_input_bytes() {
-        return Err(anyhow::anyhow!(
-            "File is too large to send to the AI model ({} MB > {} MB limit, AI_MAX_INPUT_MB)",
-            size / (1024 * 1024),
-            state.config.ai_max_input_mb
-        ));
+        return Err(ai_input_too_large(size, state.config.ai_max_input_mb));
     }
     Ok(())
 }
@@ -386,10 +413,9 @@ async fn prepare_input(
                 .await?;
             let max = state.config.ai_max_input_bytes();
             if pdf_bytes.len() as u64 > max {
-                return Err(anyhow::anyhow!(
-                    "Converted PDF is too large for the AI model ({} MB > {} MB limit)",
-                    pdf_bytes.len() as u64 / (1024 * 1024),
-                    state.config.ai_max_input_mb
+                return Err(ai_input_too_large(
+                    pdf_bytes.len() as u64,
+                    state.config.ai_max_input_mb,
                 ));
             }
             Ok(PreparedInput::Pdf {
