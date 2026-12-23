@@ -3,6 +3,9 @@
   import {
     cancelJob,
     generatePdfBlob,
+    loadActiveJob,
+    saveActiveJob,
+    serverErrorText,
     startSummarizeJob,
     subscribeToJob,
     type AiStats,
@@ -12,6 +15,7 @@
   import { toasts } from '../lib/toast.svelte';
   import { transfer } from '../lib/transfer.svelte';
   import { copyText, downloadBlob, downloadMarkdownFile, formatDuration } from '../lib/utils';
+  import IncompleteNotice from '../components/IncompleteNotice.svelte';
   import MarkdownPreview from '../components/MarkdownPreview.svelte';
 
   let { config }: { config: AppConfigResponse } = $props();
@@ -25,6 +29,8 @@
   let cancelling = $state(false);
   let aiStats = $state<AiStats | null>(null);
   let exportingPdf = $state(false);
+  let reconnecting = $state(false);
+  let warningKey = $state<string | null>(null);
 
   let activeJobId: string | null = null;
   let unsubscribeSse: (() => void) | null = null;
@@ -40,6 +46,12 @@
     if (incoming) {
       inputMarkdown = incoming;
     }
+
+    const job = loadActiveJob('summarize');
+    if (job) {
+      busy = true;
+      followJob(job.jobId);
+    }
   });
 
   onDestroy(() => {
@@ -48,6 +60,52 @@
       unsubscribeSse = null;
     }
   });
+
+  function followJob(jobId: string) {
+    activeJobId = jobId;
+
+    const stopped = () => {
+      busy = false;
+      cancelling = false;
+      reconnecting = false;
+      activeJobId = null;
+      unsubscribeSse = null;
+    };
+
+    unsubscribeSse = subscribeToJob('summarize', jobId, {
+      onSnapshot(snap) {
+        reconnecting = false;
+        if (snap.markdown) summary = snap.markdown;
+        if (snap.aiStats) aiStats = snap.aiStats;
+        if (snap.generatedTitle) generatedTitle = snap.generatedTitle;
+      },
+      onChunk(chunk) {
+        summary += chunk.delta;
+        aiStats = chunk.aiStats;
+      },
+      onDone(done) {
+        stopped();
+        if (done.status === 'completed') {
+          summary = done.markdown;
+          if (done.generatedTitle) generatedTitle = done.generatedTitle;
+          warningKey = done.warningKey ?? null;
+          if (warningKey) toasts.show(i18n.t(warningKey), 'warning', 8000);
+          else toasts.show(i18n.t('toast.summaryComplete'), 'success');
+        } else if (done.status === 'cancelled') {
+          toasts.show(i18n.t('toast.summaryCancelled'), 'info');
+        } else {
+          toasts.show(serverErrorText(done, i18n.t('progress.failed')), 'error');
+        }
+      },
+      onReconnecting() {
+        reconnecting = true;
+      },
+      onError(errorKey) {
+        stopped();
+        toasts.show(i18n.t(errorKey), 'error');
+      },
+    });
+  }
 
   async function handleSummarize() {
     if (!inputMarkdown.trim()) {
@@ -73,49 +131,13 @@
     busy = true;
     cancelling = false;
     summary = '';
+    warningKey = null;
     aiStats = null;
 
     try {
       const { jobId } = await startSummarizeJob(inputMarkdown, modelToUse);
-      activeJobId = jobId;
-
-      unsubscribeSse = subscribeToJob('summarize', jobId, {
-        onSnapshot(snap) {
-          if (snap.markdown) summary = snap.markdown;
-          if (snap.aiStats) aiStats = snap.aiStats;
-          if (snap.generatedTitle) generatedTitle = snap.generatedTitle;
-        },
-        onChunk(chunk) {
-          summary += chunk.delta;
-          aiStats = chunk.aiStats;
-        },
-        onDone(done) {
-          busy = false;
-          cancelling = false;
-          activeJobId = null;
-          unsubscribeSse = null;
-
-          if (done.status === 'completed') {
-            summary = done.markdown;
-            if (done.generatedTitle) generatedTitle = done.generatedTitle;
-            toasts.show(i18n.t('toast.summaryComplete'), 'success');
-          } else if (done.status === 'cancelled') {
-            toasts.show(i18n.t('toast.summaryCancelled'), 'info');
-          } else {
-            toasts.show(
-              done.errorKey ? i18n.t(done.errorKey) : done.error || i18n.t('progress.failed'),
-              'error'
-            );
-          }
-        },
-        onError(err) {
-          busy = false;
-          cancelling = false;
-          activeJobId = null;
-          unsubscribeSse = null;
-          toasts.show(err, 'error');
-        },
-      });
+      saveActiveJob('summarize', { jobId });
+      followJob(jobId);
     } catch (err) {
       busy = false;
       cancelling = false;
@@ -129,7 +151,7 @@
     try {
       await cancelJob('summarize', activeJobId);
     } catch {
-      // ignore
+      cancelling = false; // let the user try again
     }
   }
 
@@ -205,7 +227,7 @@
     <div class="surface-card flex items-center justify-between gap-4 px-4 py-3">
       <div class="flex items-center gap-3">
         <div class="h-4 w-4 animate-spin rounded-full border-2 border-indigo-500 border-t-transparent"></div>
-        <span class="text-xs font-medium text-main">{i18n.t('summarizer.summarizing')}</span>
+        <span class="text-xs font-medium text-main">{i18n.t(reconnecting ? 'progress.reconnecting' : 'summarizer.summarizing')}</span>
       </div>
       {#if aiStats}
         <span class="text-xs text-sub">
@@ -213,6 +235,10 @@
         </span>
       {/if}
     </div>
+  {/if}
+
+  {#if warningKey}
+    <IncompleteNotice messageKey={warningKey} />
   {/if}
 
   <div class="grid grid-cols-1 gap-5 lg:grid-cols-2">

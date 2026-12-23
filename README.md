@@ -76,7 +76,25 @@ The final Docker image contains **only** the compiled Rust binary plus Chromium,
 
 ## Environment Variables
 
-See [`.env.example`](.env.example) for all options, including `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CONVERT_MODELS`, `CONVERT_DEFAULT_MODEL`, `SUMMARIZE_MODELS`, `SUMMARIZE_DEFAULT_MODEL`, `FILENAME_MODEL`, `PDF_INPUT_MODE`, `MAX_UPLOAD_SIZE_MB`, `AI_MAX_INPUT_MB`, `MEDIA_*`, `LIBREOFFICE_PATH`, `CHROMIUM_PATH`, `PDF_MAX_CONCURRENCY`, and `HEAVY_MAX_CONCURRENCY`.
+See [`.env.example`](.env.example) for all options, including `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CONVERT_MODELS`, `CONVERT_DEFAULT_MODEL`, `SUMMARIZE_MODELS`, `SUMMARIZE_DEFAULT_MODEL`, `FILENAME_MODEL`, `PDF_INPUT_MODE`, `AI_IDLE_TIMEOUT_SECS`, `MAX_UPLOAD_SIZE_MB`, `AI_MAX_INPUT_MB`, `TEXT_MAX_INPUT_MB`, `MEDIA_*`, `LIBREOFFICE_PATH`, `OFFICE_TIMEOUT_SECS`, `CHROMIUM_PATH`, `PDF_MAX_CONCURRENCY`, and `HEAVY_MAX_CONCURRENCY`.
+
+### Exposing the server
+
+Without further settings anyone who can reach the server can use your AI key. Before publishing it:
+
+- Set `API_TOKEN`. API clients then send `Authorization: Bearer <token>`; the web UI asks for the token once and keeps it in an HttpOnly cookie. `/api/health` stays open for health checks.
+- `MAX_ACTIVE_JOBS` and `MAX_JOBS_PER_IP` cap concurrent work. Behind Cloudflare or several proxies, see `CLIENT_IP_HEADER`.
+- Clients can only choose models listed in `CONVERT_MODELS` / `SUMMARIZE_MODELS`.
+- `CORS_ORIGIN` is unset by default: other websites cannot read the API from a browser.
+
+## Development
+
+```bash
+cd web && npm ci && npm run check && npm test && npm run build && cd ..
+cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
+```
+
+CI runs the same checks on every pull request and before every image build.
 
 ## License
 

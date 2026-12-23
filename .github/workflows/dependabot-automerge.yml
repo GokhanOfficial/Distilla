@@ -1,10 +1,11 @@
 name: dependabot-automerge
 
 # Ortak Dependabot otomatik birleştirme (2026-12-19). Bütün projelerde aynı dosya; yalnız
-# tetikleyen workflow, runner, OTOMATIK_TURLER ve IMAGE_WORKFLOW değişir.
+# tetikleyen workflow, runner, OTOMATIK_TURLER, KALITE_KONTROLU ve IMAGE_WORKFLOW değişir.
 # Birleştirme koşulları (hepsi):
 #   - PR'ı dependabot[bot] açtı ve dal bu repoda (fork değil),
 #   - tetikleyen workflow başarılı ve commit'teki bütün kontroller yeşil,
+#   - KALITE_KONTROLU işi (fmt, clippy, testler, svelte-check) gerçekten çalışmış ve başarılı,
 #   - commit meta verisindeki her güncelleme türü OTOMATIK_TURLER içinde (güvenlik PR'ları dahil),
 #   - birleştirme kontrol edilen commit'e kilitli (--match-head-commit).
 # Major ya da türü okunamayan PR'a bir kez yorum bırakılır, elle incelenir.
@@ -35,8 +36,9 @@ jobs:
           BASE: ${{ github.event.repository.default_branch }}
           SHA: ${{ github.event.workflow_run.head_sha }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
-          # Repoda test yok, yalnız image derlemesi bekleniyor: yalnız patch otomatik birleşir.
-          OTOMATIK_TURLER: "patch"
+          # Repoda PR testleri var (publish.yml > quality): minor ve patch otomatik birleşir.
+          OTOMATIK_TURLER: "minor patch"
+          KALITE_KONTROLU: "quality"
           IMAGE_WORKFLOW: "publish.yml"
         run: |
           set -euo pipefail
@@ -47,6 +49,11 @@ jobs:
           kalan=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
                   --jq '[.check_runs[] | select(.name != "dependabot-merge") | select(.status != "completed" or (.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral"))] | length')
           if [ "$kalan" != "0" ]; then echo "Bitmemiş veya başarısız $kalan kontrol var; sonraki tamamlanmada tekrar denenecek."; exit 0; fi
+
+          # Yukarıdaki sorgu atlanan işleri sorun saymaz; kalite kapısı atlanmış olmamalı.
+          kalite=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+                   --jq '[.check_runs[] | select(.name == env.KALITE_KONTROLU and .conclusion == "success")] | length')
+          if [ "$kalite" = "0" ]; then echo "Kalite kapısı ($KALITE_KONTROLU) bu commit'te başarıyla çalışmamış; birleştirilmiyor."; exit 0; fi
 
           # Dependabot commit mesajına her bağımlılık için "update-type: version-update:semver-<tür>" yazar.
           mesaj=$(gh api "repos/$REPO/commits/$SHA" --jq '.commit.message')

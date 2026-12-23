@@ -1,9 +1,12 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import {
     cancelJob,
     generatePdfBlob,
     generateTitle,
+    loadActiveJob,
+    saveActiveJob,
+    serverErrorText,
     startConversionUpload,
     subscribeToJob,
     type AiStats,
@@ -24,6 +27,7 @@
     getFileCategory,
     simpleHash,
   } from '../lib/utils';
+  import IncompleteNotice from '../components/IncompleteNotice.svelte';
   import MarkdownPreview from '../components/MarkdownPreview.svelte';
 
   let { config }: { config: AppConfigResponse } = $props();
@@ -43,6 +47,10 @@
   let mediaProgress = $state<MediaProgress | null>(null);
   let aiStats = $state<AiStats | null>(null);
 
+  let reconnecting = $state(false);
+  // File name of a job resumed after a reload, when selectedFile is gone.
+  let resumedFilename = $state<string | null>(null);
+
   let activeUploadAbort: (() => void) | null = null;
   let activeJobId: string | null = null;
   let unsubscribeSse: (() => void) | null = null;
@@ -50,6 +58,7 @@
   // Result state
   let markdown = $state('');
   let hasResult = $state(false);
+  let warningKey = $state<string | null>(null);
   let viewMode = $state<'markdown' | 'preview' | 'split'>('split');
   let cachedTitle = $state<string | null>(null);
   let cachedTitleHash = $state('');
@@ -79,6 +88,14 @@
     activeJobId = null;
   }
 
+  onMount(() => {
+    const job = loadActiveJob('convert');
+    if (!job) return;
+    resumedFilename = job.filename ?? null;
+    busy = true;
+    followJob(job.jobId);
+  });
+
   onDestroy(() => {
     cleanupActive();
   });
@@ -96,7 +113,13 @@
       return;
     }
 
+    if (['.txt', '.md', '.markdown'].includes(ext) && file.size > config.textMaxInputMb * 1024 * 1024) {
+      toasts.show(`${i18n.t('errors.textTooLarge')} (${config.textMaxInputMb} MB)`, 'error');
+      return;
+    }
+
     selectedFile = file;
+    resumedFilename = null;
   }
 
   function handleDrop(e: DragEvent) {
@@ -130,6 +153,67 @@
     }
   }
 
+  function followJob(jobId: string) {
+    activeJobId = jobId;
+    stage = 'processing';
+    uploadProgress = null;
+
+    const stopped = () => {
+      busy = false;
+      cancelling = false;
+      reconnecting = false;
+      stage = 'idle';
+      activeJobId = null;
+      unsubscribeSse = null;
+    };
+
+    unsubscribeSse = subscribeToJob('convert', jobId, {
+      onSnapshot(snap) {
+        reconnecting = false;
+        jobProgress = snap.progress;
+        jobMessageKey = snap.messageKey;
+        mediaProgress = snap.mediaProgress ?? null;
+        aiStats = snap.aiStats ?? null;
+        if (snap.markdown) {
+          markdown = snap.markdown;
+          hasResult = true;
+        }
+      },
+      onState(st) {
+        jobProgress = st.progress;
+        jobMessageKey = st.messageKey;
+        mediaProgress = st.mediaProgress ?? null;
+        if (st.aiStats) aiStats = st.aiStats;
+      },
+      onChunk(chunk) {
+        markdown += chunk.delta;
+        aiStats = chunk.aiStats;
+        hasResult = true;
+      },
+      onDone(done) {
+        stopped();
+        if (done.status === 'completed') {
+          markdown = done.markdown;
+          hasResult = true;
+          warningKey = done.warningKey ?? null;
+          if (warningKey) toasts.show(i18n.t(warningKey), 'warning', 8000);
+          else toasts.show(i18n.t('toast.conversionComplete'), 'success');
+        } else if (done.status === 'cancelled') {
+          toasts.show(i18n.t('toast.conversionCancelled'), 'info');
+        } else {
+          toasts.show(serverErrorText(done, i18n.t('progress.failed')), 'error');
+        }
+      },
+      onReconnecting() {
+        reconnecting = true;
+      },
+      onError(errorKey) {
+        stopped();
+        toasts.show(i18n.t(errorKey), 'error');
+      },
+    });
+  }
+
   async function startConvert() {
     if (!selectedFile) {
       toasts.show(i18n.t('toast.noFile'), 'error');
@@ -156,6 +240,8 @@
     mediaProgress = null;
     aiStats = null;
     markdown = '';
+    warningKey = null;
+    resumedFilename = null;
     cachedTitle = null;
     cachedTitleHash = '';
 
@@ -167,61 +253,8 @@
 
       const { jobId } = await upload.promise;
       activeUploadAbort = null;
-      activeJobId = jobId;
-      stage = 'processing';
-      uploadProgress = null;
-
-      unsubscribeSse = subscribeToJob('convert', jobId, {
-        onSnapshot(snap) {
-          jobProgress = snap.progress;
-          jobMessageKey = snap.messageKey;
-          mediaProgress = snap.mediaProgress ?? null;
-          aiStats = snap.aiStats ?? null;
-          if (snap.markdown) {
-            markdown = snap.markdown;
-            hasResult = true;
-          }
-        },
-        onState(st) {
-          jobProgress = st.progress;
-          jobMessageKey = st.messageKey;
-          mediaProgress = st.mediaProgress ?? null;
-          if (st.aiStats) aiStats = st.aiStats;
-        },
-        onChunk(chunk) {
-          markdown += chunk.delta;
-          aiStats = chunk.aiStats;
-          hasResult = true;
-        },
-        onDone(done) {
-          busy = false;
-          cancelling = false;
-          stage = 'idle';
-          activeJobId = null;
-          unsubscribeSse = null;
-
-          if (done.status === 'completed') {
-            markdown = done.markdown;
-            hasResult = true;
-            toasts.show(i18n.t('toast.conversionComplete'), 'success');
-          } else if (done.status === 'cancelled') {
-            toasts.show(i18n.t('toast.conversionCancelled'), 'info');
-          } else {
-            toasts.show(
-              done.errorKey ? i18n.t(done.errorKey) : done.error || i18n.t('progress.failed'),
-              'error'
-            );
-          }
-        },
-        onError(err) {
-          busy = false;
-          cancelling = false;
-          stage = 'idle';
-          activeJobId = null;
-          unsubscribeSse = null;
-          toasts.show(err, 'error');
-        },
-      });
+      saveActiveJob('convert', { jobId, filename: selectedFile.name });
+      followJob(jobId);
     } catch (err) {
       busy = false;
       cancelling = false;
@@ -246,7 +279,7 @@
       try {
         await cancelJob('convert', activeJobId);
       } catch {
-        // ignore network hiccup on cancel
+        cancelling = false; // let the user try again
       }
     }
   }
@@ -261,7 +294,7 @@
       cachedTitleHash = hash;
       return title;
     } catch {
-      const fallback = selectedFile?.name.replace(/\.[^/.]+$/, '') || 'document';
+      const fallback = (selectedFile?.name ?? resumedFilename)?.replace(/\.[^/.]+$/, '') || 'document';
       return fallback;
     }
   }
@@ -450,8 +483,15 @@
             <div class="h-7 w-7 shrink-0 animate-spin rounded-full border-2 border-indigo-500 border-t-transparent"></div>
             <div>
               <p class="text-sm font-semibold text-main">
-                {stage === 'uploading' ? i18n.t('converter.uploading') : i18n.t(jobMessageKey)}
+                {#if stage === 'uploading'}
+                  {i18n.t('converter.uploading')}
+                {:else}
+                  {i18n.t(reconnecting ? 'progress.reconnecting' : jobMessageKey)}
+                {/if}
               </p>
+              {#if resumedFilename}
+                <p class="mt-0.5 truncate text-xs text-dim">{resumedFilename}</p>
+              {/if}
               {#if stage === 'uploading' && uploadProgress}
                 <p class="mt-0.5 text-xs text-sub">
                   {i18n.t('converter.uploaded')}: {formatFileSize(uploadProgress.loaded)} / {formatFileSize(uploadProgress.total)}
@@ -507,6 +547,9 @@
   <!-- Result Editor & Preview -->
   {#if hasResult}
     <section class="space-y-4">
+      {#if warningKey}
+        <IncompleteNotice messageKey={warningKey} />
+      {/if}
       <div class="flex flex-wrap items-center justify-between gap-3">
         <!-- View Tabs -->
         <div class="surface-elevated flex items-center gap-1 rounded-xl p-1">

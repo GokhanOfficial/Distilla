@@ -1,16 +1,15 @@
 use crate::config::{find_in_path, MediaConfig};
 use crate::formats::{FormatKind, FormatSpec};
 use crate::jobs::MediaProgress;
+use crate::services::process;
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
-use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+const FFPROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct PreparedAudio {
@@ -98,24 +97,29 @@ impl MediaEncoder {
         Ok(())
     }
 
-    pub async fn probe(&self, input_path: &Path) -> Result<MediaInfo> {
-        let output = Command::new(&self.config.ffprobe_path)
-            .args([
-                "-v",
-                "quiet",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-            ])
-            .arg(input_path)
-            .output()
-            .await
-            .context("Failed to run ffprobe")?;
+    pub async fn probe(
+        &self,
+        input_path: &Path,
+        cancel_token: &CancellationToken,
+    ) -> Result<MediaInfo> {
+        let mut cmd = process::command(&self.config.ffprobe_path);
+        cmd.args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(input_path);
+        let output =
+            process::run("ffprobe", cmd, FFPROBE_TIMEOUT, cancel_token, |_| async {}).await?;
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow!("ffprobe failed: {}", stderr.trim()));
+            return Err(anyhow!(
+                "ffprobe failed: {}",
+                output.stderr_tail.join(" | ")
+            ));
         }
 
         let parsed: FfprobeOutput =
@@ -181,7 +185,7 @@ impl MediaEncoder {
             ));
         }
 
-        let info = self.probe(input_path).await?;
+        let info = self.probe(input_path, &cancel_token).await?;
         self.ensure_fits_minimum_bitrate(info.duration_seconds)?;
 
         let mut bitrate =
@@ -262,7 +266,7 @@ impl MediaEncoder {
         Fut: Future<Output = ()>,
     {
         let channels = if bitrate_kbps <= 48 { "1" } else { "2" };
-        let mut cmd = Command::new(&self.config.ffmpeg_path);
+        let mut cmd = process::command(&self.config.ffmpeg_path);
         cmd.args(["-hide_banner", "-y", "-i"])
             .arg(input_path)
             .args([
@@ -283,93 +287,46 @@ impl MediaEncoder {
                 "pipe:2",
                 "-nostats",
             ])
-            .arg(output_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .arg(output_path);
 
-        // Start FFmpeg in its own process group so cancel kills cleanly
-        #[cfg(unix)]
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-
-        let mut child = cmd.spawn().context("Failed to spawn ffmpeg")?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| anyhow!("Failed to capture ffmpeg stderr"))?;
-        let mut reader = BufReader::new(stderr).lines();
-        let mut tail_lines: VecDeque<String> = VecDeque::with_capacity(20);
         let started = Instant::now();
         let mut last_reported_percent: Option<u8> = None;
 
-        loop {
-            tokio::select! {
-                _ = cancel_token.cancelled() => {
-                    kill_child_group(&mut child).await;
-                    return Err(anyhow!("Cancelled"));
+        let output = process::run("FFmpeg", cmd, self.config.timeout, &cancel_token, |line| {
+            let progress = parse_out_time_secs(&line).and_then(|current_secs| {
+                let pct = ((current_secs / duration_secs) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8;
+                if last_reported_percent == Some(pct) {
+                    return None;
                 }
-                line_res = reader.next_line() => {
-                    match line_res? {
-                        Some(line) => {
-                            if let Some(raw_us) = line
-                                .strip_prefix("out_time_us=")
-                                .or_else(|| line.strip_prefix("out_time_ms="))
-                            {
-                                if let Ok(us) = raw_us.trim().parse::<u64>() {
-                                    let current_secs = (us as f64) / 1_000_000.0;
-                                    let pct = ((current_secs / duration_secs) * 100.0)
-                                        .round()
-                                        .clamp(0.0, 100.0) as u8;
-                                    if last_reported_percent != Some(pct) {
-                                        last_reported_percent = Some(pct);
-                                        let elapsed = started.elapsed().as_secs();
-                                        let eta = if pct > 0 && pct < 100 {
-                                            let el_f = started.elapsed().as_secs_f64().max(0.5);
-                                            Some(((el_f / (pct as f64)) * ((100 - pct) as f64)).ceil() as u64)
-                                        } else {
-                                            None
-                                        };
-                                        on_progress(MediaProgress {
-                                            percent: pct,
-                                            bitrate_kbps,
-                                            attempt,
-                                            duration_seconds: duration_secs,
-                                            elapsed_seconds: elapsed,
-                                            eta_seconds: eta,
-                                        }).await;
-                                    }
-                                }
-                            } else if !line.contains('=') && !line.trim().is_empty() {
-                                if tail_lines.len() >= 20 {
-                                    tail_lines.pop_front();
-                                }
-                                tail_lines.push_back(line);
-                            }
-                        }
-                        None => break,
-                    }
+                last_reported_percent = Some(pct);
+                let eta = (pct > 0 && pct < 100).then(|| {
+                    let elapsed = started.elapsed().as_secs_f64().max(0.5);
+                    ((elapsed / (pct as f64)) * ((100 - pct) as f64)).ceil() as u64
+                });
+                Some(on_progress(MediaProgress {
+                    percent: pct,
+                    bitrate_kbps,
+                    attempt,
+                    duration_seconds: duration_secs,
+                    elapsed_seconds: started.elapsed().as_secs(),
+                    eta_seconds: eta,
+                }))
+            });
+            async move {
+                if let Some(report) = progress {
+                    report.await;
                 }
             }
-        }
+        })
+        .await?;
 
-        let status = tokio::select! {
-            _ = cancel_token.cancelled() => {
-                kill_child_group(&mut child).await;
-                return Err(anyhow!("Cancelled"));
-            }
-            st = child.wait() => st.context("Failed waiting for ffmpeg")?,
-        };
-
-        if !status.success() {
-            let err_summary = tail_lines.into_iter().collect::<Vec<_>>().join(" | ");
+        if !output.status.success() {
+            let err_summary = output.stderr_tail.join(" | ");
             return Err(anyhow!(
                 "FFmpeg exited with {}: {}",
-                status,
+                output.status,
                 if err_summary.is_empty() {
                     "unknown error".to_string()
                 } else {
@@ -392,23 +349,12 @@ impl MediaEncoder {
     }
 }
 
-pub async fn kill_child_group(child: &mut tokio::process::Child) {
-    #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
-        }
-        tokio::select! {
-            _ = child.wait() => return,
-            _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
-                unsafe {
-                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                }
-            }
-        }
-    }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+/// Both `out_time_us` and (despite its name) `out_time_ms` are in microseconds.
+fn parse_out_time_secs(line: &str) -> Option<f64> {
+    line.strip_prefix("out_time_us=")
+        .or_else(|| line.strip_prefix("out_time_ms="))
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|us| us as f64 / 1_000_000.0)
 }
 
 #[cfg(test)]
@@ -424,6 +370,7 @@ mod tests {
             min_audio_bitrate_kbps: 32,
             max_audio_bitrate_kbps: 320,
             output_sample_rate: 44100,
+            timeout: Duration::from_secs(60),
         })
     }
 

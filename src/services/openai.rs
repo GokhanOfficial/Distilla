@@ -1,4 +1,5 @@
 use crate::config::{OpenAiConfig, PdfInputMode};
+use crate::error::KeyedError;
 use crate::prompts::{
     clean_ai_filename, clean_markdown_fence, sanitize_filename, DOCUMENT_PROMPT, FILENAME_PROMPT,
     MEDIA_PROMPT, SUMMARIZE_PROMPT,
@@ -43,6 +44,38 @@ pub enum PreparedInput {
     },
 }
 
+/// Why the model's answer is (or may be) cut short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Incomplete {
+    /// `finish_reason: length`: the output token limit was reached.
+    Length,
+    /// `finish_reason: content_filter`.
+    ContentFilter,
+    /// The stream broke off without `[DONE]` or a finish reason.
+    Interrupted,
+    /// The API went silent mid-answer.
+    Stalled,
+}
+
+impl Incomplete {
+    /// i18n key shown next to the partial result.
+    pub fn warning_key(self) -> &'static str {
+        match self {
+            Self::Length => "warnings.aiLength",
+            Self::ContentFilter => "warnings.aiContentFilter",
+            Self::Interrupted => "warnings.aiInterrupted",
+            Self::Stalled => "warnings.aiStalled",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AiOutput {
+    pub text: String,
+    /// `Some` if `text` is only part of the answer.
+    pub incomplete: Option<Incomplete>,
+}
+
 /// Raw bytes per base64 chunk; a multiple of 3 so no padding appears mid-stream.
 const B64_CHUNK_RAW: usize = 3 * 64 * 1024;
 
@@ -71,7 +104,7 @@ impl OpenAiService {
         model: &str,
         cancel_token: CancellationToken,
         on_chunk: F,
-    ) -> Result<String>
+    ) -> Result<AiOutput>
     where
         F: FnMut(String) -> Fut,
         Fut: Future<Output = ()>,
@@ -163,10 +196,8 @@ impl OpenAiService {
             Some(source) => build_streamed_body(json_bytes, token.as_bytes(), source).await?,
         };
 
-        let raw = self
-            .stream_chat_completion(body, content_length, cancel_token, on_chunk)
-            .await?;
-        Ok(clean_markdown_fence(&raw))
+        self.stream_chat_completion(body, content_length, cancel_token, on_chunk)
+            .await
     }
 
     pub async fn stream_summarize<F, Fut>(
@@ -175,7 +206,7 @@ impl OpenAiService {
         model: &str,
         cancel_token: CancellationToken,
         on_chunk: F,
-    ) -> Result<String>
+    ) -> Result<AiOutput>
     where
         F: FnMut(String) -> Fut,
         Fut: Future<Output = ()>,
@@ -200,10 +231,8 @@ impl OpenAiService {
         drop(payload);
         let len = json_bytes.len() as u64;
 
-        let raw = self
-            .stream_chat_completion(reqwest::Body::from(json_bytes), len, cancel_token, on_chunk)
-            .await?;
-        Ok(clean_markdown_fence(&raw))
+        self.stream_chat_completion(reqwest::Body::from(json_bytes), len, cancel_token, on_chunk)
+            .await
     }
 
     pub async fn generate_filename(
@@ -297,12 +326,13 @@ impl OpenAiService {
         content_length: u64,
         cancel_token: CancellationToken,
         mut on_chunk: F,
-    ) -> Result<String>
+    ) -> Result<AiOutput>
     where
         F: FnMut(String) -> Fut,
         Fut: Future<Output = ()>,
     {
         let url = format!("{}/chat/completions", self.config.base_url);
+        let idle_timeout = self.config.idle_timeout;
 
         let send_fut = self
             .client
@@ -317,12 +347,17 @@ impl OpenAiService {
 
         let response = tokio::select! {
             _ = cancel_token.cancelled() => return Err(anyhow!("Cancelled")),
-            res = send_fut => res.context("Failed to connect to AI API")?,
+            res = tokio::time::timeout(idle_timeout, send_fut) => res
+                .map_err(|_| ai_timeout(idle_timeout))?
+                .context("Failed to connect to AI API")?,
         };
 
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
+            let text = tokio::time::timeout(Duration::from_secs(30), response.text())
+                .await
+                .map(|body| body.unwrap_or_default())
+                .unwrap_or_default();
             let detail = serde_json::from_str::<Value>(&text)
                 .ok()
                 .and_then(|v| extract_api_error(&v))
@@ -337,68 +372,173 @@ impl OpenAiService {
         }
 
         let mut stream = response.bytes_stream();
-        let mut buffer: Vec<u8> = Vec::with_capacity(4096);
-        let mut full_text = String::new();
+        let mut parser = StreamParser::default();
+        let mut broke_off = None;
 
-        loop {
+        while !parser.done {
             let next_chunk = tokio::select! {
                 _ = cancel_token.cancelled() => return Err(anyhow!("Cancelled")),
-                item = stream.next() => item,
+                item = tokio::time::timeout(idle_timeout, stream.next()) => item,
             };
+            let deltas = match next_chunk {
+                Ok(Some(Ok(bytes))) => parser.push(&bytes)?,
+                Ok(None) => {
+                    let deltas = parser.finish()?;
+                    parser.done = true;
+                    deltas
+                }
+                // A lost connection must not throw away what was already received.
+                Ok(Some(Err(err))) if parser.has_text() => {
+                    tracing::warn!("AI stream broke off: {}", err);
+                    broke_off = Some(Incomplete::Interrupted);
+                    break;
+                }
+                Err(_) if parser.has_text() => {
+                    tracing::warn!("AI stream silent for {} s", idle_timeout.as_secs());
+                    broke_off = Some(Incomplete::Stalled);
+                    break;
+                }
+                Ok(Some(Err(err))) => return Err(err).context("AI stream read error"),
+                Err(_) => return Err(ai_timeout(idle_timeout)),
+            };
+            for delta in deltas {
+                on_chunk(delta).await;
+            }
+        }
 
-            let Some(chunk_result) = next_chunk else {
+        parser.into_output(broke_off)
+    }
+}
+
+fn ai_timeout(limit: Duration) -> anyhow::Error {
+    KeyedError::new(
+        "errors.aiTimeout",
+        format!("AI API sent no data for {} s", limit.as_secs()),
+    )
+    .into()
+}
+
+/// Incremental parser for a chat-completions SSE stream.
+#[derive(Default)]
+struct StreamParser {
+    buffer: Vec<u8>,
+    text: String,
+    finish_reason: Option<String>,
+    /// `[DONE]` was seen (or the stream was read to its end).
+    done: bool,
+    done_marker: bool,
+    saw_event: bool,
+    /// Non-SSE lines, kept until the first event: the whole response is plain JSON if a
+    /// proxy ignored `stream: true`.
+    plain: Vec<u8>,
+}
+
+impl StreamParser {
+    fn has_text(&self) -> bool {
+        !self.text.trim().is_empty()
+    }
+
+    /// Consumes a network chunk and returns the text deltas it completed.
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>> {
+        self.buffer.extend_from_slice(bytes);
+        let mut deltas = Vec::new();
+        while let Some(newline_pos) = self.buffer.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=newline_pos).collect();
+            deltas.extend(self.line(&line)?);
+            if self.done {
                 break;
-            };
-            let bytes = chunk_result.context("AI stream read error")?;
-            buffer.extend_from_slice(&bytes);
-
-            while let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
-                let line_bytes: Vec<u8> = buffer.drain(..=newline_pos).collect();
-                let line = String::from_utf8_lossy(&line_bytes);
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with(':') {
-                    continue;
-                }
-                if let Some(data) = trimmed.strip_prefix("data:") {
-                    let data = data.trim();
-                    if data == "[DONE]" {
-                        return Ok(full_text);
-                    }
-                    if let Ok(parsed) = serde_json::from_str::<Value>(data) {
-                        if let Some(err) = extract_api_error(&parsed) {
-                            return Err(anyhow!("AI stream error: {}", err));
-                        }
-                        if let Some(delta) = parsed
-                            .pointer("/choices/0/delta/content")
-                            .and_then(|v| v.as_str())
-                        {
-                            if !delta.is_empty() {
-                                full_text.push_str(delta);
-                                on_chunk(delta.to_string()).await;
-                            }
-                        }
-                    }
-                }
             }
         }
+        Ok(deltas)
+    }
 
-        // Handle non-SSE JSON response if proxy ignored stream=true
-        if full_text.is_empty() && !buffer.is_empty() {
-            if let Ok(parsed) = serde_json::from_slice::<Value>(&buffer) {
-                if let Some(err) = extract_api_error(&parsed) {
-                    return Err(anyhow!("AI API error: {}", err));
-                }
-                if let Some(content) = parsed
-                    .pointer("/choices/0/message/content")
-                    .and_then(|v| v.as_str())
-                {
-                    full_text.push_str(content);
-                    on_chunk(content.to_string()).await;
-                }
+    /// Call at end of stream: handles an unterminated last line and plain JSON responses.
+    fn finish(&mut self) -> Result<Vec<String>> {
+        let rest = std::mem::take(&mut self.buffer);
+        let mut deltas: Vec<String> = self.line(&rest)?.into_iter().collect();
+        if !self.saw_event {
+            let plain = std::mem::take(&mut self.plain);
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&plain) {
+                deltas.extend(self.completion(&parsed, "/choices/0/message/content")?);
+                // The response is a single document, so it cannot have broken off.
+                self.done_marker = true;
             }
         }
+        Ok(deltas)
+    }
 
-        Ok(full_text)
+    fn line(&mut self, raw: &[u8]) -> Result<Option<String>> {
+        let line = String::from_utf8_lossy(raw);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            return Ok(None);
+        }
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            if !self.saw_event {
+                self.plain.extend_from_slice(raw);
+            }
+            return Ok(None);
+        };
+        self.saw_event = true;
+        self.plain = Vec::new();
+        let data = data.trim();
+        if data == "[DONE]" {
+            self.done = true;
+            self.done_marker = true;
+            return Ok(None);
+        }
+        match serde_json::from_str::<Value>(data) {
+            Ok(parsed) => self.completion(&parsed, "/choices/0/delta/content"),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn completion(&mut self, parsed: &Value, content_ptr: &str) -> Result<Option<String>> {
+        if let Some(err) = extract_api_error(parsed) {
+            return Err(anyhow!("AI API error: {}", err));
+        }
+        if let Some(reason) = parsed
+            .pointer("/choices/0/finish_reason")
+            .and_then(|v| v.as_str())
+            .filter(|r| !r.is_empty())
+        {
+            self.finish_reason = Some(reason.to_string());
+        }
+        let delta = parsed
+            .pointer(content_ptr)
+            .and_then(|v| v.as_str())
+            .filter(|d| !d.is_empty());
+        if let Some(delta) = delta {
+            self.text.push_str(delta);
+        }
+        Ok(delta.map(str::to_string))
+    }
+
+    /// `broke_off` is set when reading stopped before the end of the stream.
+    fn into_output(self, broke_off: Option<Incomplete>) -> Result<AiOutput> {
+        let incomplete = match self.finish_reason.as_deref() {
+            Some(r) if r.eq_ignore_ascii_case("length") || r.eq_ignore_ascii_case("max_tokens") => {
+                Some(Incomplete::Length)
+            }
+            Some(r) if r.eq_ignore_ascii_case("content_filter") => Some(Incomplete::ContentFilter),
+            // The model finished; only the (optional) `[DONE]` got lost.
+            Some(_) => None,
+            None if self.done_marker => None,
+            None => Some(broke_off.unwrap_or(Incomplete::Interrupted)),
+        };
+
+        let text = clean_markdown_fence(&self.text);
+        if text.is_empty() {
+            return Err(KeyedError::new(
+                "errors.aiEmptyOutput",
+                format!(
+                    "AI returned no text (finish_reason: {})",
+                    self.finish_reason.as_deref().unwrap_or("none")
+                ),
+            )
+            .into());
+        }
+        Ok(AiOutput { text, incomplete })
     }
 }
 
@@ -519,6 +659,171 @@ fn sample_markdown(markdown: &str, edge_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::error_key;
+    use tokio::io::AsyncWriteExt;
+
+    fn delta(text: &str) -> String {
+        format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"content":text}}]})
+        )
+    }
+
+    fn finish(reason: &str) -> String {
+        format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{},"finish_reason":reason}]})
+        )
+    }
+
+    /// Runs a summarization against a local server that sends `body` and then either
+    /// closes the connection or (`hang`) keeps it open without sending anything.
+    async fn summarize_against(
+        body: String,
+        declared_len: Option<usize>,
+        hang: bool,
+    ) -> (Result<AiOutput>, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !request.ends_with(b"}") {
+                let n = socket.read(&mut buf).await.unwrap();
+                request.extend_from_slice(&buf[..n]);
+            }
+            let length = declared_len
+                .map(|n| format!("Content-Length: {}\r\n", n))
+                .unwrap_or_default();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{}Connection: close\r\n\r\n",
+                length
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+            if hang {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let service = OpenAiService::new(OpenAiConfig {
+            api_key: "test".into(),
+            base_url,
+            convert_models: vec![],
+            default_convert_model: None,
+            summarize_models: vec![],
+            default_summarize_model: None,
+            filename_model: None,
+            pdf_input_mode: PdfInputMode::ImageUrl,
+            idle_timeout: Duration::from_millis(400),
+        });
+        let mut streamed = String::new();
+        let result = service
+            .stream_summarize("text", "model", CancellationToken::new(), |d| {
+                streamed.push_str(&d);
+                async {}
+            })
+            .await;
+        server.abort();
+        (result, streamed)
+    }
+
+    async fn outcome(body: String) -> Result<AiOutput> {
+        summarize_against(body, None, false).await.0
+    }
+
+    fn output(text: &str, incomplete: Option<Incomplete>) -> AiOutput {
+        AiOutput {
+            text: text.into(),
+            incomplete,
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_streams_have_no_warning() {
+        let done = "data: [DONE]\n\n";
+        for body in [
+            delta("Hel") + &delta("lo") + &finish("stop") + done,
+            // Proxies that omit the finish reason, or `[DONE]`, or the last newline.
+            delta("Hel") + &delta("lo") + done,
+            delta("Hel") + &delta("lo") + &finish("stop"),
+            delta("Hel") + &delta("lo") + "data: [DONE]",
+        ] {
+            assert_eq!(outcome(body).await.unwrap(), output("Hello", None));
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_output_is_kept_and_flagged() {
+        let done = "data: [DONE]\n\n";
+        for (body, expected) in [
+            (delta("Half") + &finish("length") + done, Incomplete::Length),
+            (
+                delta("Half") + &finish("content_filter") + done,
+                Incomplete::ContentFilter,
+            ),
+            (delta("Half"), Incomplete::Interrupted),
+        ] {
+            assert_eq!(outcome(body).await.unwrap(), output("Half", Some(expected)));
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_loss_keeps_partial_text() {
+        let (result, streamed) = summarize_against(delta("Half"), Some(100_000), false).await;
+        assert_eq!(
+            result.unwrap(),
+            output("Half", Some(Incomplete::Interrupted))
+        );
+        assert_eq!(streamed, "Half");
+
+        let (result, _) = summarize_against(String::new(), Some(100_000), false).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn silent_stream_hits_the_idle_timeout() {
+        let (result, _) = summarize_against(delta("Half"), None, true).await;
+        assert_eq!(result.unwrap(), output("Half", Some(Incomplete::Stalled)));
+
+        let (result, _) = summarize_against(String::new(), None, true).await;
+        assert_eq!(error_key(&result.unwrap_err()), Some("errors.aiTimeout"));
+    }
+
+    #[tokio::test]
+    async fn empty_output_is_an_error() {
+        for body in [
+            finish("stop") + "data: [DONE]\n\n",
+            delta("```markdown\n```") + &finish("stop"),
+            String::new(),
+        ] {
+            let err = outcome(body).await.unwrap_err();
+            assert_eq!(error_key(&err), Some("errors.aiEmptyOutput"));
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_plain_json_from_non_streaming_proxies() {
+        let response = |reason: &str| {
+            let value = json!({"choices":[{
+                "message": {"content": "Hello"}, "finish_reason": reason
+            }]});
+            serde_json::to_string_pretty(&value).unwrap() + "\n"
+        };
+        assert_eq!(
+            outcome(response("stop")).await.unwrap(),
+            output("Hello", None)
+        );
+        assert_eq!(
+            outcome(response("length")).await.unwrap(),
+            output("Hello", Some(Incomplete::Length))
+        );
+        let err = outcome(json!({"error": {"message": "quota"}}).to_string())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("quota"));
+    }
 
     #[tokio::test]
     async fn streams_file_as_exact_base64() {

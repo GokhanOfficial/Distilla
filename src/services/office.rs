@@ -1,13 +1,11 @@
 use crate::config::{find_in_path, OfficeConfig};
-use crate::services::media::kill_child_group;
+use crate::services::process;
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
@@ -88,7 +86,7 @@ impl OfficeConverter {
         let out_dir = temp_dir.join("lo-out");
         tokio::fs::create_dir_all(&out_dir).await?;
 
-        let mut cmd = Command::new(&self.config.libreoffice_path);
+        let mut cmd = process::command(&self.config.libreoffice_path);
         cmd.arg(format!(
             "-env:UserInstallation=file://{}",
             profile_dir.display()
@@ -102,38 +100,22 @@ impl OfficeConverter {
             "--outdir",
         ])
         .arg(&out_dir)
-        .arg(input_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .arg(input_path);
 
-        #[cfg(unix)]
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
+        let output = process::run(
+            "LibreOffice",
+            cmd,
+            self.config.timeout,
+            &cancel_token,
+            |_| async {},
+        )
+        .await?;
 
-        let mut child = cmd.spawn().context("Failed to spawn LibreOffice")?;
-        let mut stderr_pipe = child.stderr.take();
-
-        let status = tokio::select! {
-            _ = cancel_token.cancelled() => {
-                kill_child_group(&mut child).await;
-                return Err(anyhow!("Cancelled"));
-            }
-            res = child.wait() => res.context("LibreOffice execution failed")?,
-        };
-
-        if !status.success() {
-            let mut stderr_buf = Vec::new();
-            if let Some(ref mut pipe) = stderr_pipe {
-                use tokio::io::AsyncReadExt;
-                let _ = pipe.read_to_end(&mut stderr_buf).await;
-            }
-            let stderr = String::from_utf8_lossy(&stderr_buf);
-            return Err(anyhow!("LibreOffice conversion failed: {}", stderr.trim()));
+        if !output.status.success() {
+            return Err(anyhow!(
+                "LibreOffice conversion failed: {}",
+                output.stderr_tail.join(" | ")
+            ));
         }
 
         let pdf_path = find_pdf_in_dir(&out_dir).await?;
