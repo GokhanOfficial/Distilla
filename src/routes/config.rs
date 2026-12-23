@@ -28,6 +28,7 @@ pub async fn public_config(State(state): State<AppState>) -> Json<Value> {
         "summarizeModels": state.config.openai.summarize_models,
         "defaultSummarizeModel": state.config.openai.default_summarize_model,
         "maxUploadSizeMb": state.config.max_upload_size_mb,
+        "textMaxInputMb": state.config.text_max_input_mb,
         "mediaMaxOutputSizeMb": state.config.media.max_output_size_mb,
         "supportedExtensions": formats::all_extensions(),
         "formats": formats::public_formats(),

@@ -1,3 +1,4 @@
+use crate::error::error_key;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -65,6 +66,8 @@ pub struct JobSnapshot {
     pub error: Option<String>,
     /// i18n key for `error` when the frontend can localize it.
     pub error_key: Option<String>,
+    /// i18n key set when the job completed but `markdown` is only a partial result.
+    pub warning_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,6 +97,8 @@ pub enum JobEvent {
         error: Option<String>,
         #[serde(rename = "errorKey")]
         error_key: Option<String>,
+        #[serde(rename = "warningKey")]
+        warning_key: Option<String>,
     },
 }
 
@@ -142,6 +147,7 @@ impl JobManager {
             ai_stats: None,
             error: None,
             error_key: None,
+            warning_key: None,
         };
 
         let entry = JobEntry {
@@ -241,6 +247,7 @@ impl JobManager {
         id: &str,
         final_markdown: String,
         generated_title: Option<String>,
+        warning_key: Option<&str>,
     ) {
         let mut jobs = self.jobs.write().await;
         let Some(entry) = jobs.get_mut(id) else {
@@ -256,6 +263,7 @@ impl JobManager {
         entry.snapshot.media_progress = None;
         entry.snapshot.markdown = final_markdown.clone();
         entry.snapshot.generated_title = generated_title.clone();
+        entry.snapshot.warning_key = warning_key.map(str::to_string);
         entry.completed_at = Some(Instant::now());
 
         let _ = entry.tx.send(JobEvent::Done {
@@ -264,14 +272,14 @@ impl JobManager {
             generated_title,
             error: None,
             error_key: None,
+            warning_key: entry.snapshot.warning_key.clone(),
         });
     }
 
-    pub async fn fail(&self, id: &str, error_msg: String) {
-        self.fail_with_key(id, error_msg, None).await;
-    }
-
-    pub async fn fail_with_key(&self, id: &str, error_msg: String, error_key: Option<&str>) {
+    /// Text streamed so far stays in the snapshot.
+    pub async fn fail(&self, id: &str, err: &anyhow::Error) {
+        let error_msg = err.to_string();
+        let error_key = error_key(err);
         let mut jobs = self.jobs.write().await;
         let Some(entry) = jobs.get_mut(id) else {
             return;
@@ -293,6 +301,7 @@ impl JobManager {
             generated_title: None,
             error: Some(error_msg),
             error_key: error_key.map(str::to_string),
+            warning_key: None,
         });
     }
 
@@ -314,6 +323,7 @@ impl JobManager {
                 generated_title: None,
                 error: Some("Cancelled".to_string()),
                 error_key: None,
+                warning_key: None,
             });
         }
         Some(entry.snapshot.clone())

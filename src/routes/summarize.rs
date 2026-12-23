@@ -1,5 +1,6 @@
 use crate::jobs::JobKind;
-use crate::routes::{json_error, stream_job_events, AppState};
+use crate::routes::{acquire_slot, json_error, model_error, stream_job_events, AppState, ClientIp};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -15,8 +16,21 @@ pub struct SummarizeRequest {
 
 pub async fn start_job(
     State(state): State<AppState>,
-    Json(payload): Json<SummarizeRequest>,
+    client: ClientIp,
+    payload: Result<Json<SummarizeRequest>, JsonRejection>,
 ) -> Response {
+    let limit_mb = state.config.text_max_input_mb;
+    let payload = match payload {
+        Ok(Json(payload)) => payload,
+        Err(err) if err.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return text_too_large(limit_mb)
+        }
+        Err(err) => return json_error(err.status(), err.body_text(), "errors.badRequest"),
+    };
+    if payload.markdown.len() as u64 > state.config.text_max_input_bytes() {
+        return text_too_large(limit_mb);
+    }
+
     let text = payload.markdown.trim().to_string();
     if text.is_empty() {
         return json_error(
@@ -26,17 +40,18 @@ pub async fn start_job(
         );
     }
 
-    let Some(model) = payload
-        .model
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty())
-        .or_else(|| state.config.openai.default_summarize_model.clone())
-    else {
-        return json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "No summarizer AI model configured (set SUMMARIZE_MODELS in .env)",
-            "errors.noModelConfigured",
-        );
+    let model = match state
+        .config
+        .openai
+        .resolve_summarize_model(payload.model.as_deref())
+    {
+        Ok(model) => model,
+        Err(err) => return model_error(err, "SUMMARIZE_MODELS"),
+    };
+
+    let permit = match acquire_slot(&state.job_limits, client) {
+        Ok(permit) => permit,
+        Err(resp) => return resp,
     };
 
     let (job_id, cancel_token) = state.jobs.create_job(JobKind::Summarize, None).await;
@@ -46,6 +61,7 @@ pub async fn start_job(
     let task_job_id = job_id.clone();
 
     tokio::spawn(async move {
+        let _permit = permit;
         task_state
             .jobs
             .set_phase(
@@ -71,7 +87,7 @@ pub async fn start_job(
             })
             .await
         {
-            Ok(summary) => {
+            Ok(output) => {
                 if cancel_token.is_cancelled() {
                     task_state.jobs.cancel(&task_job_id).await;
                     return;
@@ -79,7 +95,7 @@ pub async fn start_job(
 
                 let title = match task_state
                     .openai
-                    .generate_filename(&summary, Some(&model))
+                    .generate_filename(&output.text, Some(&model))
                     .await
                 {
                     Ok(t) => Some(t),
@@ -89,14 +105,21 @@ pub async fn start_job(
                     }
                 };
 
-                task_state.jobs.complete(&task_job_id, summary, title).await;
+                let warning = output.incomplete.map(|i| i.warning_key());
+                if let Some(warning) = warning {
+                    tracing::warn!(job_id = %task_job_id, warning, "Summary is incomplete");
+                }
+                task_state
+                    .jobs
+                    .complete(&task_job_id, output.text, title, warning)
+                    .await;
             }
             Err(err) => {
                 if cancel_token.is_cancelled() {
                     task_state.jobs.cancel(&task_job_id).await;
                 } else {
                     tracing::error!(job_id = %task_job_id, "Summarization failed: {}", err);
-                    task_state.jobs.fail(&task_job_id, err.to_string()).await;
+                    task_state.jobs.fail(&task_job_id, &err).await;
                 }
             }
         }
@@ -111,6 +134,14 @@ pub async fn start_job(
         })),
     )
         .into_response()
+}
+
+fn text_too_large(limit_mb: u64) -> Response {
+    json_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!("Text exceeds the {} MB limit (TEXT_MAX_INPUT_MB)", limit_mb),
+        "errors.textTooLarge",
+    )
 }
 
 pub async fn get_job(State(state): State<AppState>, Path(id): Path<String>) -> Response {

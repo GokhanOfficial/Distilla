@@ -67,6 +67,26 @@ docker build -t gokhanofficial/distilla:latest .
 
 Final Docker imajında Node.js runtime'ı yer almaz; yalnızca derlenmiş Rust binary'si ile Chromium, FFmpeg, LibreOffice ve Noto fontları bulunur.
 
+### Sunucuyu dışarı açmak
+
+Ek ayar yapılmazsa sunucuya erişebilen herkes AI anahtarınızı kullanabilir. Yayına almadan önce:
+
+- `API_TOKEN` tanımlayın. API istemcileri `Authorization: Bearer <token>` gönderir; web arayüzü anahtarı bir kez sorar ve HttpOnly çerezde saklar. `/api/health` sağlık kontrolleri için açık kalır.
+- `MAX_ACTIVE_JOBS` ve `MAX_JOBS_PER_IP` eşzamanlı iş sayısını sınırlar. Cloudflare veya birden fazla proxy arkasında `CLIENT_IP_HEADER` ayarına bakın.
+- İstemciler yalnızca `CONVERT_MODELS` / `SUMMARIZE_MODELS` içindeki modelleri seçebilir.
+- `CORS_ORIGIN` varsayılan olarak boştur: başka siteler API'yi tarayıcıdan okuyamaz.
+
+Tüm ayarlar için [`.env.example`](.env.example) dosyasına bakın.
+
+## Geliştirme
+
+```bash
+cd web && npm ci && npm run check && npm test && npm run build && cd ..
+cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
+```
+
+CI aynı kontrolleri her pull request'te ve her imaj derlemesinden önce çalıştırır.
+
 ## Lisans
 
 MIT — detaylar için [LICENSE](LICENSE) dosyasına bakın.

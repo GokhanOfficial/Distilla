@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import Header from './components/Header.svelte';
+  import LoginForm from './components/LoginForm.svelte';
   import ToastContainer from './components/ToastContainer.svelte';
   import ConverterPage from './pages/ConverterPage.svelte';
   import SummarizerPage from './pages/SummarizerPage.svelte';
   import MdToPdfPage from './pages/MdToPdfPage.svelte';
-  import { fetchAppConfig, type AppConfigResponse } from './lib/api';
+  import { fetchAppConfig, UnauthorizedError, type AppConfigResponse } from './lib/api';
   import { i18n } from './lib/i18n.svelte';
   import { router } from './lib/router.svelte';
   import { toasts } from './lib/toast.svelte';
@@ -17,6 +18,7 @@
     summarizeModels: [],
     defaultSummarizeModel: null,
     maxUploadSizeMb: 1024,
+    textMaxInputMb: 5,
     mediaMaxOutputSizeMb: 100,
     supportedExtensions: [
       '.pdf', '.txt', '.md', '.docx', '.doc', '.pptx', '.ppt', '.xlsx', '.xls',
@@ -30,21 +32,36 @@
 
   let appConfig = $state<AppConfigResponse>(fallbackConfig);
 
-  onMount(async () => {
+  // Pages resume running jobs on mount, so they wait until access is settled.
+  let access = $state<'pending' | 'denied' | 'granted'>('pending');
+
+  async function loadConfig() {
     try {
       appConfig = await fetchAppConfig();
       document.title = `${appConfig.appName} — ${i18n.t('app.tagline')}`;
-    } catch {
+      access = 'granted';
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        access = 'denied';
+        return;
+      }
       toasts.show(i18n.t('toast.serverUnreachable'), 'error');
+      access = 'granted';
     }
-  });
+  }
+
+  onMount(loadConfig);
 </script>
 
 <div class="flex min-h-screen flex-col">
   <Header appName={appConfig.appName} />
 
   <main class="flex-1 px-4 py-8">
-    {#if router.path === '/summarizer'}
+    {#if access === 'denied'}
+      <LoginForm onsuccess={loadConfig} />
+    {:else if access === 'pending'}
+      <!-- config request in flight -->
+    {:else if router.path === '/summarizer'}
       <SummarizerPage config={appConfig} />
     {:else if router.path === '/md-to-pdf'}
       <MdToPdfPage config={appConfig} />

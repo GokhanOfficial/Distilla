@@ -1,3 +1,9 @@
+import { i18n } from './i18n.svelte';
+
+export { loadActiveJob, saveActiveJob, subscribeToJob } from './jobStream';
+
+export type JobKind = 'convert' | 'summarize';
+
 export interface ModelOption {
   id: string;
   label: string;
@@ -17,6 +23,7 @@ export interface AppConfigResponse {
   summarizeModels: ModelOption[];
   defaultSummarizeModel: string | null;
   maxUploadSizeMb: number;
+  textMaxInputMb: number;
   mediaMaxOutputSizeMb: number;
   supportedExtensions: string[];
   formats: FormatInfo[];
@@ -53,7 +60,7 @@ export interface AiStats {
 
 export interface JobSnapshot {
   jobId: string;
-  kind: 'convert' | 'summarize';
+  kind: JobKind;
   status: 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled';
   phase: string;
   messageKey: string;
@@ -65,6 +72,8 @@ export interface JobSnapshot {
   aiStats?: AiStats | null;
   error?: string | null;
   errorKey?: string | null;
+  /** Set when the job completed but the text is only a partial result. */
+  warningKey?: string | null;
 }
 
 export interface JobStreamHandlers {
@@ -84,14 +93,47 @@ export interface JobStreamHandlers {
     generatedTitle?: string | null;
     error?: string | null;
     errorKey?: string | null;
+    warningKey?: string | null;
   }) => void;
-  onError?: (err: string) => void;
+  /** The connection dropped and is being re-established; onSnapshot follows on success. */
+  onReconnecting?: () => void;
+  /** Following the job failed for good; receives an i18n key. */
+  onError?: (errorKey: string) => void;
+}
+
+export class UnauthorizedError extends Error {}
+
+/** Localized text for a server error, falling back to the server's own message. */
+export function serverErrorText(
+  data: { error?: string | null; errorKey?: string | null },
+  fallback: string,
+): string {
+  const localized = data.errorKey ? i18n.t(data.errorKey) : '';
+  if (localized && localized !== data.errorKey) return localized;
+  return data.error || fallback;
+}
+
+async function readJson(res: Response) {
+  return res.json().catch(() => ({}));
 }
 
 export async function fetchAppConfig(): Promise<AppConfigResponse> {
   const res = await fetch('/api/config');
+  if (res.status === 401) throw new UnauthorizedError();
   if (!res.ok) throw new Error('Failed to load server configuration');
   return res.json();
+}
+
+/** Exchanges the API token for an HttpOnly cookie. Returns false if it was rejected. */
+export async function login(token: string): Promise<boolean> {
+  const res = await fetch('/api/auth', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token }),
+  });
+  if (res.status === 401) return false;
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return true;
 }
 
 export function startConversionUpload(
@@ -129,7 +171,7 @@ export function startConversionUpload(
         if (xhr.status >= 200 && xhr.status < 300 && data.jobId) {
           resolve({ jobId: data.jobId });
         } else {
-          reject(new Error(data.error || `Upload failed (HTTP ${xhr.status})`));
+          reject(new Error(serverErrorText(data, `Upload failed (HTTP ${xhr.status})`)));
         }
       } catch {
         reject(new Error(`Upload failed (HTTP ${xhr.status})`));
@@ -160,83 +202,14 @@ export async function startSummarizeJob(markdown: string, model: string): Promis
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ markdown, model }),
   });
-  const data = await res.json();
+  const data = await readJson(res);
   if (!res.ok || !data.jobId) {
-    throw new Error(data.error || 'Failed to start summarization');
+    throw new Error(serverErrorText(data, `Failed to start summarization (HTTP ${res.status})`));
   }
   return { jobId: data.jobId };
 }
 
-export function subscribeToJob(
-  kind: 'convert' | 'summarize',
-  jobId: string,
-  handlers: JobStreamHandlers,
-): () => void {
-  const url = `/api/${kind}/jobs/${encodeURIComponent(jobId)}/events`;
-  const es = new EventSource(url);
-  let finished = false;
-
-  const close = () => {
-    if (!finished) {
-      finished = true;
-      es.close();
-    }
-  };
-
-  es.addEventListener('snapshot', (e) => {
-    try {
-      const snap: JobSnapshot = JSON.parse((e as MessageEvent).data);
-      handlers.onSnapshot?.(snap);
-      if (['completed', 'failed', 'cancelled'].includes(snap.status)) {
-        handlers.onDone?.({
-          status: snap.status,
-          markdown: snap.markdown,
-          generatedTitle: snap.generatedTitle,
-          error: snap.error,
-          errorKey: snap.errorKey,
-        });
-        close();
-      }
-    } catch {
-      // ignore malformed
-    }
-  });
-
-  es.addEventListener('state', (e) => {
-    try {
-      handlers.onState?.(JSON.parse((e as MessageEvent).data));
-    } catch {
-      // ignore
-    }
-  });
-
-  es.addEventListener('chunk', (e) => {
-    try {
-      handlers.onChunk?.(JSON.parse((e as MessageEvent).data));
-    } catch {
-      // ignore
-    }
-  });
-
-  es.addEventListener('done', (e) => {
-    try {
-      handlers.onDone?.(JSON.parse((e as MessageEvent).data));
-    } finally {
-      close();
-    }
-  });
-
-  es.onerror = () => {
-    if (!finished) {
-      close();
-      handlers.onError?.('Connection to stream lost');
-    }
-  };
-
-  return close;
-}
-
-export async function cancelJob(kind: 'convert' | 'summarize', jobId: string): Promise<void> {
+export async function cancelJob(kind: JobKind, jobId: string): Promise<void> {
   await fetch(`/api/${kind}/jobs/${encodeURIComponent(jobId)}/cancel`, {
     method: 'POST',
   });
@@ -248,7 +221,8 @@ export async function generateTitle(markdown: string, model?: string): Promise<s
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ markdown, model }),
   });
-  const data = await res.json();
+  const data = await readJson(res);
+  if (!res.ok) throw new Error(serverErrorText(data, `HTTP ${res.status}`));
   return data.title || 'document';
 }
 
@@ -260,14 +234,9 @@ export async function generatePdfBlob(markdown: string, filename: string): Promi
   });
 
   if (!res.ok) {
-    let errMsg = `PDF generation failed (HTTP ${res.status})`;
-    try {
-      const errData = await res.json();
-      if (errData.error) errMsg = errData.error;
-    } catch {
-      // non-json error
-    }
-    throw new Error(errMsg);
+    throw new Error(
+      serverErrorText(await readJson(res), `PDF generation failed (HTTP ${res.status})`),
+    );
   }
 
   const blob = await res.blob();

@@ -1,5 +1,6 @@
+use crate::config::ModelError;
 use crate::prompts::sanitize_filename;
-use crate::routes::{json_error, AppState};
+use crate::routes::{acquire_slot, json_error, model_error, AppState, ClientIp};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -16,6 +17,7 @@ pub struct TitleRequest {
 
 pub async fn generate(
     State(state): State<AppState>,
+    client: ClientIp,
     Json(payload): Json<TitleRequest>,
 ) -> Response {
     if payload.markdown.trim().is_empty() {
@@ -26,9 +28,23 @@ pub async fn generate(
         );
     }
 
+    let model = payload
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    if model.is_some_and(|m| !state.config.openai.is_known_model(m)) {
+        return model_error(ModelError::NotAllowed, "CONVERT_MODELS or SUMMARIZE_MODELS");
+    }
+
+    let _permit = match acquire_slot(&state.request_limits, client) {
+        Ok(permit) => permit,
+        Err(resp) => return resp,
+    };
+
     match state
         .openai
-        .generate_filename(&payload.markdown, payload.model.as_deref())
+        .generate_filename(&payload.markdown, model)
         .await
     {
         Ok(title) => Json(json!({

@@ -1,5 +1,6 @@
+use crate::error::error_key;
 use crate::prompts::sanitize_filename;
-use crate::routes::{json_error, AppState};
+use crate::routes::{acquire_slot, json_error, AppState, ClientIp};
 use axum::extract::State;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -12,7 +13,11 @@ pub struct PdfRequest {
     pub filename: Option<String>,
 }
 
-pub async fn generate(State(state): State<AppState>, Json(payload): Json<PdfRequest>) -> Response {
+pub async fn generate(
+    State(state): State<AppState>,
+    client: ClientIp,
+    Json(payload): Json<PdfRequest>,
+) -> Response {
     if payload.markdown.trim().is_empty() {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -20,6 +25,11 @@ pub async fn generate(State(state): State<AppState>, Json(payload): Json<PdfRequ
             "errors.noContent",
         );
     }
+
+    let _permit = match acquire_slot(&state.request_limits, client) {
+        Ok(permit) => permit,
+        Err(resp) => return resp,
+    };
 
     let raw_name = payload.filename.as_deref().unwrap_or("document");
     let stem = raw_name.strip_suffix(".pdf").unwrap_or(raw_name);
@@ -59,7 +69,7 @@ pub async fn generate(State(state): State<AppState>, Json(payload): Json<PdfRequ
             json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 err.to_string(),
-                "errors.pdfFailed",
+                error_key(&err).unwrap_or("errors.pdfFailed"),
             )
         }
     }

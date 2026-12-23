@@ -1,16 +1,24 @@
+use crate::error::KeyedError;
 use crate::formats::{detect_format, FormatKind, FormatSpec};
 use crate::jobs::JobKind;
-use crate::routes::{json_error, stream_job_events, AppState};
+use crate::limits::ActivePermit;
+use crate::routes::{acquire_slot, json_error, model_error, stream_job_events, AppState, ClientIp};
 use crate::services::openai::{BinarySource, PreparedInput};
+use axum::extract::multipart::MultipartError;
 use axum::extract::{Multipart, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+/// A stalled upload would otherwise hold its job slot forever.
+const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const REJECTED_UPLOAD_DRAIN: Duration = Duration::from_secs(60);
 
 struct TempDirGuard {
     path: PathBuf,
@@ -37,7 +45,31 @@ impl Drop for TempDirGuard {
 }
 
 /// POST /api/convert/jobs - Single-step streaming multipart upload to isolated temp dir + async job start
-pub async fn start_job(State(state): State<AppState>, mut multipart: Multipart) -> Response {
+pub async fn start_job(
+    State(state): State<AppState>,
+    client: ClientIp,
+    mut multipart: Multipart,
+) -> Response {
+    let resp = match acquire_slot(&state.job_limits, client) {
+        Ok(permit) => receive_and_start(state, permit, &mut multipart).await,
+        Err(resp) => resp,
+    };
+    if !resp.status().is_success() {
+        // Browsers report a network error instead of our response if the connection closes
+        // while they are still sending, so discard the rest of a rejected upload.
+        let _ = tokio::time::timeout(REJECTED_UPLOAD_DRAIN, async {
+            while let Ok(Some(_)) = multipart.next_field().await {}
+        })
+        .await;
+    }
+    resp
+}
+
+async fn receive_and_start(
+    state: AppState,
+    permit: ActivePermit,
+    multipart: &mut Multipart,
+) -> Response {
     let job_dir = state
         .config
         .temp_root
@@ -52,20 +84,22 @@ pub async fn start_job(State(state): State<AppState>, mut multipart: Multipart) 
     }
 
     let mut guard = Some(TempDirGuard::new(job_dir.clone()));
-    let mut selected_model: Option<String> = state.config.openai.default_convert_model.clone();
+    let mut requested_model: Option<String> = None;
     let mut saved_file: Option<(PathBuf, String, &'static FormatSpec)> = None;
-    let max_bytes = state.config.max_upload_bytes();
 
-    while let Ok(Some(mut field)) = multipart.next_field().await {
+    loop {
+        let mut field = match with_upload_timeout(multipart.next_field()).await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(resp) => return resp,
+        };
         let field_name = field.name().unwrap_or_default().to_string();
 
         if field_name == "model" {
-            if let Ok(val) = field.text().await {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    selected_model = Some(trimmed.to_string());
-                }
-            }
+            requested_model = match with_upload_timeout(field.text()).await {
+                Ok(value) => Some(value),
+                Err(resp) => return resp,
+            };
             continue;
         }
 
@@ -97,9 +131,18 @@ pub async fn start_job(State(state): State<AppState>, mut multipart: Multipart) 
                 }
             };
 
+            let is_text = matches!(spec.kind, FormatKind::Text);
+            let max_bytes = if is_text {
+                state
+                    .config
+                    .text_max_input_bytes()
+                    .min(state.config.max_upload_bytes())
+            } else {
+                state.config.max_upload_bytes()
+            };
             let mut total_written: u64 = 0;
             loop {
-                match field.chunk().await {
+                match with_upload_timeout(field.chunk()).await {
                     Ok(Some(chunk)) => {
                         total_written += chunk.len() as u64;
                         if total_written > max_bytes {
@@ -107,10 +150,14 @@ pub async fn start_job(State(state): State<AppState>, mut multipart: Multipart) 
                             return json_error(
                                 StatusCode::PAYLOAD_TOO_LARGE,
                                 format!(
-                                    "File exceeds maximum upload size of {} MB",
-                                    state.config.max_upload_size_mb
+                                    "File exceeds the maximum size of {} MB",
+                                    max_bytes / (1024 * 1024)
                                 ),
-                                "errors.fileTooLarge",
+                                if is_text {
+                                    "errors.textTooLarge"
+                                } else {
+                                    "errors.fileTooLarge"
+                                },
                             );
                         }
                         if let Err(err) = file.write_all(&chunk).await {
@@ -123,14 +170,7 @@ pub async fn start_job(State(state): State<AppState>, mut multipart: Multipart) 
                         }
                     }
                     Ok(None) => break,
-                    Err(err) => {
-                        tracing::warn!("Multipart upload interrupted: {}", err);
-                        return json_error(
-                            StatusCode::BAD_REQUEST,
-                            format!("Upload interrupted: {}", err),
-                            "errors.uploadFailed",
-                        );
-                    }
+                    Err(resp) => return resp,
                 }
             }
 
@@ -159,12 +199,13 @@ pub async fn start_job(State(state): State<AppState>, mut multipart: Multipart) 
         return json_error(StatusCode::BAD_REQUEST, "No file uploaded", "errors.noFile");
     };
 
-    let Some(selected_model) = selected_model.filter(|m| !m.trim().is_empty()) else {
-        return json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "No converter AI model configured (set CONVERT_MODELS in .env)",
-            "errors.noModelConfigured",
-        );
+    let selected_model = match state
+        .config
+        .openai
+        .resolve_convert_model(requested_model.as_deref())
+    {
+        Ok(model) => model,
+        Err(err) => return model_error(err, "CONVERT_MODELS"),
     };
 
     let (job_id, cancel_token) = state
@@ -186,6 +227,7 @@ pub async fn start_job(State(state): State<AppState>, mut multipart: Multipart) 
     let task_job_id = job_id.clone();
 
     tokio::spawn(async move {
+        let _permit = permit;
         let _cleanup_guard = task_guard;
         run_conversion_job(
             task_state,
@@ -209,6 +251,32 @@ pub async fn start_job(State(state): State<AppState>, mut multipart: Multipart) 
         })),
     )
         .into_response()
+}
+
+/// Awaits the next piece of the upload; `Err` is the response to send.
+#[allow(clippy::result_large_err)]
+async fn with_upload_timeout<T>(
+    read: impl std::future::Future<Output = Result<T, MultipartError>>,
+) -> Result<T, Response> {
+    match tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, read).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => {
+            tracing::warn!("Multipart upload interrupted: {}", err);
+            Err(json_error(
+                StatusCode::BAD_REQUEST,
+                format!("Upload interrupted: {}", err),
+                "errors.uploadFailed",
+            ))
+        }
+        Err(_) => {
+            tracing::warn!("Multipart upload stalled");
+            Err(json_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "Upload stalled",
+                "errors.uploadFailed",
+            ))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -267,11 +335,7 @@ async fn run_conversion_job(
                 state.jobs.cancel(&job_id).await;
             } else {
                 tracing::error!(job_id = %job_id, "Preparation failed: {}", err);
-                let key = err.downcast_ref::<KeyedError>().map(|e| e.key);
-                state
-                    .jobs
-                    .fail_with_key(&job_id, err.to_string(), key)
-                    .await;
+                state.jobs.fail(&job_id, &err).await;
             }
             return;
         }
@@ -303,12 +367,21 @@ async fn run_conversion_job(
         })
         .await
     {
-        Ok(final_md) => {
+        Ok(output) => {
             if cancel_token.is_cancelled() {
                 state.jobs.cancel(&job_id).await;
             } else {
-                tracing::info!(job_id = %job_id, chars = final_md.len(), "Conversion completed");
-                state.jobs.complete(&job_id, final_md, None).await;
+                let warning = output.incomplete.map(|i| i.warning_key());
+                tracing::info!(
+                    job_id = %job_id,
+                    chars = output.text.len(),
+                    warning,
+                    "Conversion completed"
+                );
+                state
+                    .jobs
+                    .complete(&job_id, output.text, None, warning)
+                    .await;
             }
         }
         Err(err) => {
@@ -316,41 +389,26 @@ async fn run_conversion_job(
                 state.jobs.cancel(&job_id).await;
             } else {
                 tracing::error!(job_id = %job_id, "AI conversion failed: {}", err);
-                state.jobs.fail(&job_id, err.to_string()).await;
+                state.jobs.fail(&job_id, &err).await;
             }
         }
     }
 }
 
-/// An error the frontend can localize via `key`.
-#[derive(Debug)]
-struct KeyedError {
-    key: &'static str,
-    msg: String,
-}
-
-impl std::fmt::Display for KeyedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.msg)
-    }
-}
-
-impl std::error::Error for KeyedError {}
-
 fn ai_input_too_large(size: u64, limit_mb: u64) -> anyhow::Error {
-    KeyedError {
-        key: "errors.aiInputTooLarge",
-        msg: format!(
+    KeyedError::new(
+        "errors.aiInputTooLarge",
+        format!(
             "File is too large to send to the AI model ({} MB > {} MB limit, AI_MAX_INPUT_MB)",
             size / (1024 * 1024),
             limit_mb
         ),
-    }
+    )
     .into()
 }
 
 /// Rejects documents/images larger than AI_MAX_INPUT_MB before they are sent to the model.
-async fn ensure_ai_input_size(state: &AppState, path: &PathBuf) -> anyhow::Result<()> {
+async fn ensure_ai_input_size(state: &AppState, path: &FsPath) -> anyhow::Result<()> {
     let size = tokio::fs::metadata(path).await?.len();
     if size > state.config.ai_max_input_bytes() {
         return Err(ai_input_too_large(size, state.config.ai_max_input_mb));
@@ -358,19 +416,33 @@ async fn ensure_ai_input_size(state: &AppState, path: &PathBuf) -> anyhow::Resul
     Ok(())
 }
 
+/// Loads a text upload into memory only if it is within `limit_mb`.
+async fn read_text_input(path: &FsPath, limit_mb: u64) -> anyhow::Result<String> {
+    let size = tokio::fs::metadata(path).await?.len();
+    if size > limit_mb * 1024 * 1024 {
+        return Err(KeyedError::new(
+            "errors.textTooLarge",
+            format!("Text exceeds the {} MB limit (TEXT_MAX_INPUT_MB)", limit_mb),
+        )
+        .into());
+    }
+    let bytes = tokio::fs::read(path).await?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()))
+}
+
 async fn prepare_input(
     state: &AppState,
     job_id: &str,
-    input_path: &PathBuf,
+    input_path: &FsPath,
     filename: &str,
     spec: &'static FormatSpec,
-    job_dir: &PathBuf,
+    job_dir: &FsPath,
     cancel_token: CancellationToken,
 ) -> anyhow::Result<PreparedInput> {
     match spec.kind {
         FormatKind::Text => {
-            let bytes = tokio::fs::read(input_path).await?;
-            let content = String::from_utf8_lossy(&bytes).into_owned();
+            let content = read_text_input(input_path, state.config.text_max_input_mb).await?;
             Ok(PreparedInput::Text {
                 content,
                 filename: filename.to_string(),
@@ -379,14 +451,14 @@ async fn prepare_input(
         FormatKind::Image => {
             ensure_ai_input_size(state, input_path).await?;
             Ok(PreparedInput::Image {
-                source: BinarySource::File(input_path.clone()),
+                source: BinarySource::File(input_path.to_path_buf()),
                 mime: spec.canonical_mime.to_string(),
             })
         }
         FormatKind::Pdf => {
             ensure_ai_input_size(state, input_path).await?;
             Ok(PreparedInput::Pdf {
-                source: BinarySource::File(input_path.clone()),
+                source: BinarySource::File(input_path.to_path_buf()),
                 filename: filename.to_string(),
             })
         }
@@ -478,5 +550,25 @@ pub async fn cancel_job(State(state): State<AppState>, Path(id): Path<String>) -
             Json(json!({ "success": true, "job": snap })).into_response()
         }
         None => json_error(StatusCode::NOT_FOUND, "Job not found", "errors.jobNotFound"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::error_key;
+
+    #[tokio::test]
+    async fn text_input_is_size_checked_before_reading() {
+        let path = std::env::temp_dir().join(format!("distilla-text-{}", Uuid::new_v4()));
+        // Sparse 8 GiB file: reading it would be slow and exhaust memory.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(8 << 30).unwrap();
+        let err = read_text_input(&path, 5).await.unwrap_err();
+        assert_eq!(error_key(&err), Some("errors.textTooLarge"));
+
+        std::fs::write(&path, b"caf\xe9").unwrap();
+        assert_eq!(read_text_input(&path, 5).await.unwrap(), "caf\u{fffd}");
+        std::fs::remove_file(&path).unwrap();
     }
 }

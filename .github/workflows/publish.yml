@@ -3,6 +3,8 @@ name: publish
 # Build the amd64 + arm64 image and push it to Docker Hub on every change that affects it, or manually.
 # Weekly: rebuilt without cache so the base image and OS packages stay fresh (the server pulls via Watchtower).
 # Pull requests (Dependabot included): build only, never push.
+# Every run starts with the `quality` job; without it nothing is built, pushed or auto-merged
+# (dependabot-automerge.yml checks this job by name).
 on:
   push:
     branches: [main]
@@ -31,9 +33,45 @@ env:
   IMAGE: gokhanofficial/distilla
 
 jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # Pinned so that new lints in a Rust release cannot block the monthly rebuild.
+      RUST_TOOLCHAIN: "1.100.1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # The Rust crate embeds web/dist and assets/pdf, so the web build comes first.
+      - name: Web - install, check, test, build
+        working-directory: web
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm run build
+
+      - name: Rust - toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
   # Each architecture is built on a native runner (compiling Rust under QEMU is very slow)
   # and pushed by digest; the merge job then tags both as one multi-arch image.
   build:
+    needs: quality
     strategy:
       matrix:
         include:

@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +25,58 @@ pub struct OpenAiConfig {
     pub default_summarize_model: Option<String>,
     pub filename_model: Option<String>,
     pub pdf_input_mode: PdfInputMode,
+    /// Longest silence tolerated from the AI API (waiting for the response or mid-stream).
+    pub idle_timeout: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelError {
+    NotConfigured,
+    NotAllowed,
+}
+
+impl OpenAiConfig {
+    pub fn resolve_convert_model(&self, requested: Option<&str>) -> Result<String, ModelError> {
+        resolve_model(
+            requested,
+            &self.convert_models,
+            self.default_convert_model.as_deref(),
+        )
+    }
+
+    pub fn resolve_summarize_model(&self, requested: Option<&str>) -> Result<String, ModelError> {
+        resolve_model(
+            requested,
+            &self.summarize_models,
+            self.default_summarize_model.as_deref(),
+        )
+    }
+
+    /// Filename generation accepts any model either page may offer.
+    pub fn is_known_model(&self, id: &str) -> bool {
+        self.resolve_convert_model(Some(id)).is_ok()
+            || self.resolve_summarize_model(Some(id)).is_ok()
+    }
+}
+
+/// Picks the requested model only if the operator listed it; the configured default is
+/// always allowed. A blank request means "use the default".
+fn resolve_model(
+    requested: Option<&str>,
+    allowed: &[ModelOption],
+    default: Option<&str>,
+) -> Result<String, ModelError> {
+    let default = default.filter(|d| !d.is_empty());
+    let Some(id) = requested.map(str::trim).filter(|r| !r.is_empty()) else {
+        return default.map(str::to_string).ok_or(ModelError::NotConfigured);
+    };
+    if default == Some(id) || allowed.iter().any(|m| m.id == id) {
+        Ok(id.to_string())
+    } else if default.is_none() && allowed.is_empty() {
+        Err(ModelError::NotConfigured)
+    } else {
+        Err(ModelError::NotAllowed)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +88,8 @@ pub struct MediaConfig {
     pub min_audio_bitrate_kbps: u32,
     pub max_audio_bitrate_kbps: u32,
     pub output_sample_rate: u32,
+    /// Hard limit for a single FFmpeg run.
+    pub timeout: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +98,8 @@ pub struct OfficeConfig {
     pub google_client_id: Option<String>,
     pub google_client_secret: Option<String>,
     pub google_token_json: Option<String>,
+    /// Hard limit for a single LibreOffice run.
+    pub timeout: Duration,
 }
 
 impl OfficeConfig {
@@ -72,9 +129,19 @@ pub struct AppConfig {
     pub port: u16,
     pub app_name: String,
     pub app_url: Option<String>,
-    pub cors_origin: String,
+    /// Origins allowed to call the API from other sites. Empty = same-origin only.
+    pub cors_origins: Vec<String>,
+    /// When set, every /api route except health and auth requires this token.
+    pub api_token: Option<String>,
+    /// Header carrying the client IP, read only when the peer is a private address.
+    pub client_ip_header: Option<String>,
+    /// 0 disables the respective limit.
+    pub max_active_jobs: usize,
+    pub max_jobs_per_ip: usize,
     pub max_upload_size_mb: u64,
     pub ai_max_input_mb: u64,
+    /// Text goes into the AI request in memory (several copies), so it has its own low cap.
+    pub text_max_input_mb: u64,
     /// Global cap on RAM-heavy work (Chromium, LibreOffice, ffmpeg, AI input prep).
     pub heavy_max_concurrency: usize,
     pub openai: OpenAiConfig,
@@ -91,13 +158,18 @@ impl AppConfig {
         let port = env_u16("PORT", 3000);
         let app_name = env_string("APP_NAME").unwrap_or_else(|| "Distilla".to_string());
         let app_url = env_string("APP_URL");
-        let cors_origin = env_string("CORS_ORIGIN").unwrap_or_else(|| "*".to_string());
+        let cors_origins = parse_list(env_string("CORS_ORIGIN").as_deref());
+        let api_token = env_string("API_TOKEN");
+        let client_ip_header = env_string("CLIENT_IP_HEADER");
+        let max_active_jobs = env_u64("MAX_ACTIVE_JOBS", 10) as usize;
+        let max_jobs_per_ip = env_u64("MAX_JOBS_PER_IP", 3) as usize;
 
         let max_upload_size_mb = env_u64_opt("MAX_UPLOAD_SIZE_MB")
             .or_else(|| env_u64_opt("MAX_FILE_SIZE"))
             .unwrap_or(1024)
             .max(1);
         let ai_max_input_mb = env_u64_opt("AI_MAX_INPUT_MB").unwrap_or(30).max(1);
+        let text_max_input_mb = env_u64("TEXT_MAX_INPUT_MB", 5).max(1);
         let heavy_max_concurrency = (env_u64("HEAVY_MAX_CONCURRENCY", 2) as usize).max(1);
 
         let api_key = env_string("OPENAI_API_KEY").unwrap_or_default();
@@ -135,6 +207,7 @@ impl AppConfig {
             min_audio_bitrate_kbps: env_u32("MEDIA_MIN_AUDIO_BITRATE_KBPS", 32).max(16),
             max_audio_bitrate_kbps: env_u32("MEDIA_MAX_AUDIO_BITRATE_KBPS", 320).max(32),
             output_sample_rate: env_u32("MEDIA_OUTPUT_SAMPLE_RATE", 44100),
+            timeout: env_secs("MEDIA_TIMEOUT_SECS", 1800),
         };
 
         let office = OfficeConfig {
@@ -143,6 +216,7 @@ impl AppConfig {
             google_client_id: env_string("GOOGLE_CLIENT_ID"),
             google_client_secret: env_string("GOOGLE_CLIENT_SECRET"),
             google_token_json: env_string("GOOGLE_TOKEN"),
+            timeout: env_secs("OFFICE_TIMEOUT_SECS", 180),
         };
 
         let chromium_path = env_string("CHROMIUM_PATH")
@@ -160,9 +234,14 @@ impl AppConfig {
             port,
             app_name,
             app_url,
-            cors_origin,
+            cors_origins,
+            api_token,
+            client_ip_header,
+            max_active_jobs,
+            max_jobs_per_ip,
             max_upload_size_mb,
             ai_max_input_mb,
+            text_max_input_mb,
             heavy_max_concurrency,
             openai: OpenAiConfig {
                 api_key,
@@ -173,6 +252,7 @@ impl AppConfig {
                 default_summarize_model,
                 filename_model,
                 pdf_input_mode,
+                idle_timeout: env_secs("AI_IDLE_TIMEOUT_SECS", 300),
             },
             media,
             office,
@@ -187,6 +267,10 @@ impl AppConfig {
 
     pub fn ai_max_input_bytes(&self) -> u64 {
         self.ai_max_input_mb * 1024 * 1024
+    }
+
+    pub fn text_max_input_bytes(&self) -> u64 {
+        self.text_max_input_mb * 1024 * 1024
     }
 }
 
@@ -253,6 +337,14 @@ fn format_model_label(id: &str) -> String {
     } else {
         label
     }
+}
+
+fn parse_list(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(|item| item.trim().trim_end_matches('/').to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
 }
 
 fn parse_models(raw: Option<&str>) -> Vec<ModelOption> {
@@ -330,6 +422,10 @@ fn env_u64(key: &str, fallback: u64) -> u64 {
         .unwrap_or(fallback)
 }
 
+fn env_secs(key: &str, fallback: u64) -> Duration {
+    Duration::from_secs(env_u64(key, fallback).max(1))
+}
+
 fn env_u64_opt(key: &str) -> Option<u64> {
     env_string(key).and_then(|v| v.parse().ok())
 }
@@ -368,5 +464,43 @@ mod tests {
         assert_eq!(models[2].label, "Gpt 4o");
         assert!(parse_models(None).is_empty());
         assert!(parse_models(Some("  ,  ")).is_empty());
+    }
+
+    #[test]
+    fn only_configured_models_are_accepted() {
+        let allowed = parse_models(Some("cheap,better"));
+        let resolve = |req, default| resolve_model(req, &allowed, default);
+
+        assert_eq!(resolve(Some(" better "), Some("cheap")).unwrap(), "better");
+        assert_eq!(resolve(None, Some("cheap")).unwrap(), "cheap");
+        assert_eq!(resolve(Some("  "), Some("cheap")).unwrap(), "cheap");
+        assert_eq!(
+            resolve(Some("very-expensive"), Some("cheap")),
+            Err(ModelError::NotAllowed)
+        );
+        assert_eq!(
+            resolve(Some("CHEAP"), Some("cheap")),
+            Err(ModelError::NotAllowed)
+        );
+        // A default outside the list is the operator's own choice (and what the UI sends).
+        assert_eq!(resolve(Some("other"), Some("other")).unwrap(), "other");
+
+        assert_eq!(
+            resolve_model(None, &[], None),
+            Err(ModelError::NotConfigured)
+        );
+        assert_eq!(
+            resolve_model(Some("anything"), &[], None),
+            Err(ModelError::NotConfigured)
+        );
+    }
+
+    #[test]
+    fn parses_cors_origins() {
+        assert!(parse_list(None).is_empty());
+        assert_eq!(
+            parse_list(Some("https://a.example/, https://b.example")),
+            ["https://a.example", "https://b.example"]
+        );
     }
 }

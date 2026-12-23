@@ -1,14 +1,14 @@
 use crate::config::{find_in_path, PdfConfig};
+use crate::services::process;
 use anyhow::{anyhow, Context, Result};
 use lopdf::{Dictionary, Document, Object, StringFormat};
 use pulldown_cmark::{html, Event, Options, Parser};
 use rust_embed::Embed;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::process::Command;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const PDF_TIMEOUT: Duration = Duration::from_secs(45);
@@ -40,44 +40,6 @@ const INIT_JS: &str = r#"(function() {
   }
 })();
 "#;
-
-/// Kills the whole Chromium process group when dropped (e.g. the request future is
-/// cancelled), since `kill_on_drop` only kills the group leader.
-struct KillGroupGuard {
-    pid: Option<u32>,
-}
-
-impl KillGroupGuard {
-    fn new(pid: Option<u32>) -> Self {
-        Self { pid }
-    }
-
-    /// SIGKILLs leftover group members (renderer/zygote) and disarms the guard.
-    /// Call right after the leader is reaped: delaying it widens the window in which
-    /// the pgid could be reused by an unrelated process group.
-    fn kill_now(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.pid.take() {
-            unsafe {
-                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            self.pid = None;
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.pid = None;
-    }
-}
-
-impl Drop for KillGroupGuard {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
 
 #[derive(Embed)]
 #[folder = "assets/pdf/"]
@@ -183,7 +145,7 @@ impl PdfService {
 
         let file_url = format!("file://{}", html_path.display());
 
-        let mut cmd = Command::new(chromium);
+        let mut cmd = process::command(chromium);
         cmd.args([
             "--headless=new",
             "--disable-gpu",
@@ -206,73 +168,22 @@ impl PdfService {
             "--virtual-time-budget=5000",
             &format!("--print-to-pdf={}", pdf_path.display()),
             &file_url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        ]);
 
-        // Own process group so the whole Chromium tree (renderer/gpu/zygote) can be killed.
-        #[cfg(unix)]
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
+        // If this future is dropped mid-render (client disconnect) the group is SIGKILLed;
+        // on timeout Chromium is gone before the permits and render_dir are released.
+        let output = process::run(
+            "Chromium",
+            cmd,
+            PDF_TIMEOUT,
+            &CancellationToken::new(),
+            |_| async {},
+        )
+        .await?;
 
-        let mut child = cmd
-            .spawn()
-            .context("Failed to execute Chromium for PDF generation")?;
-        // SIGKILLs the whole group if this future is dropped mid-render (client disconnect).
-        let mut group_guard = KillGroupGuard::new(child.id());
-
-        let stderr_task = child.stderr.take().map(|mut stderr| {
-            tokio::spawn(async move {
-                use tokio::io::AsyncReadExt;
-                let mut tail: Vec<u8> = Vec::new();
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = stderr.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    tail.extend_from_slice(&buf[..n]);
-                    if tail.len() > 2048 {
-                        let cut = tail.len() - 2048;
-                        tail.drain(..cut);
-                    }
-                }
-                String::from_utf8_lossy(&tail).into_owned()
-            })
-        });
-
-        let status = tokio::select! {
-            res = child.wait() => {
-                group_guard.kill_now();
-                res.context("Failed to wait for Chromium")?
-            }
-            _ = tokio::time::sleep(PDF_TIMEOUT) => {
-                // Kill the whole group before returning so the semaphore permit and
-                // render_dir are only released once Chromium is really gone.
-                crate::services::media::kill_child_group(&mut child).await;
-                group_guard.disarm();
-                if let Some(task) = stderr_task {
-                    task.abort();
-                }
-                return Err(anyhow!("PDF generation timed out"));
-            }
-        };
-
-        let stderr_text = match stderr_task {
-            Some(task) => match tokio::time::timeout(Duration::from_secs(1), task).await {
-                Ok(Ok(text)) => text,
-                _ => String::new(),
-            },
-            None => String::new(),
-        };
-
-        if !status.success() || !pdf_path.exists() {
-            let chars: Vec<char> = stderr_text.chars().collect();
+        if !output.status.success() || !pdf_path.exists() {
+            let stderr = output.stderr_tail.join(" | ");
+            let chars: Vec<char> = stderr.chars().collect();
             let start = chars.len().saturating_sub(400);
             return Err(anyhow!(
                 "Chromium PDF generation failed: {}",
