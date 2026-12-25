@@ -35,6 +35,20 @@ const INIT_JS: &str = r#"(function() {
         strict: false
       });
     }
+    // KaTeX cannot wrap a display formula and paper cannot scroll, so one that is wider
+    // than its place is set smaller. Widths are measured at the printed text width
+    // (A4 less the @page side margins) once the math fonts are in.
+    var root = document.getElementById('doc-root');
+    root.style.width = '178mm';
+    root.offsetWidth; // lay out now, so that the fonts are requested
+    document.fonts.ready.then(function() {
+      root.querySelectorAll('.math-display').forEach(function(box) {
+        if (box.scrollWidth > box.clientWidth) {
+          box.style.fontSize = (0.99 * box.clientWidth / box.scrollWidth) + 'em';
+        }
+      });
+      root.style.width = ''; // only for measuring; print lays the page out itself
+    });
   } catch (e) {
     console.error(e);
   }
@@ -432,7 +446,8 @@ hr {{
 .math-display {{
   margin: 1em 0;
   text-align: center;
-  overflow-x: auto;
+  /* keeps the formula's own margins from collapsing into its neighbours' */
+  display: flow-root;
 }}
 </style>
 </head>

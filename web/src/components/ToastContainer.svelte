@@ -15,7 +15,7 @@
   }
 </script>
 
-<div class="pointer-events-none fixed bottom-4 right-4 z-[70] flex max-w-sm flex-col gap-2">
+<div class="pointer-events-none fixed bottom-4 right-4 z-[70] flex max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2">
   {#each toasts.items as item (item.id)}
     <div
       class="pointer-events-auto flex items-center gap-3 rounded-xl border px-4 py-3 text-sm shadow-xl backdrop-blur-md {badgeStyle(item.type)}"

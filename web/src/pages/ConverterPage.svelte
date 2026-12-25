@@ -559,6 +559,12 @@
     {/if}
   </section>
 
+  {#if warningKey && !hasResult}
+    <div class="mx-auto max-w-4xl">
+      <IncompleteNotice messageKey={warningKey} />
+    </div>
+  {/if}
+
   <!-- Result Editor & Preview -->
   {#if hasResult}
     <section class="space-y-4">
