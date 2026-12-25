@@ -19,6 +19,9 @@
   --code-bg: #111827;
   --code-inline-bg: #1e293b;
   --code-inline-text: #f472b6;
+  /* --bg-card over --bg-page as one opaque colour, to hide the scroll shadows */
+  --math-cover: #162030;
+  --scroll-shadow: rgba(165, 180, 252, 0.6);
 }
 
 html.light {
@@ -38,6 +41,8 @@ html.light {
   --code-bg: #f8fafc;
   --code-inline-bg: #f1f5f9;
   --code-inline-text: #be185d;
+  --math-cover: #ffffff;
+  --scroll-shadow: rgba(15, 23, 42, 0.3);
 }
 
 @layer base {
@@ -239,6 +244,25 @@ html.light {
 .doc-preview a {
   color: var(--accent);
   text-decoration: underline;
+}
+
+/* A formula wider than its card scrolls sideways; a shadow marks the side with more to see.
+   The covers move with the content and hide each shadow once that end is reached. */
+.doc-preview .math-scroll {
+  overflow-x: auto;
+  background:
+    linear-gradient(to right, var(--math-cover) 50%, transparent) left / 2.5rem 100% no-repeat local,
+    linear-gradient(to left, var(--math-cover) 50%, transparent) right / 2.5rem 100% no-repeat local,
+    radial-gradient(farthest-side at left, var(--scroll-shadow), transparent) left / 1.1rem 100% no-repeat scroll,
+    radial-gradient(farthest-side at right, var(--scroll-shadow), transparent) right / 1.1rem 100% no-repeat scroll;
+}
+
+.doc-preview blockquote {
+  --math-cover: #212a4b;
+}
+
+html.light .doc-preview blockquote {
+  --math-cover: #f1f0fd;
 }
 
 /* Highlight.js adaptive tokens */

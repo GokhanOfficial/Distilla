@@ -53,6 +53,13 @@
 
   let activeUploadAbort: (() => void) | null = null;
   let activeJobId: string | null = null;
+  /** Shown again if a new run ends without producing any text. */
+  let previous = { markdown: '', warningKey: null as string | null };
+
+  function restorePrevious() {
+    if (markdown.trim()) return;
+    ({ markdown, warningKey } = previous);
+  }
   let unsubscribeSse: (() => void) | null = null;
 
   // Result state
@@ -199,8 +206,12 @@
           if (warningKey) toasts.show(i18n.t(warningKey), 'warning', 8000);
           else toasts.show(i18n.t('toast.conversionComplete'), 'success');
         } else if (done.status === 'cancelled') {
+          restorePrevious();
           toasts.show(i18n.t('toast.conversionCancelled'), 'info');
         } else {
+          restorePrevious();
+          // IncompleteNotice translates keys and shows any other text as it is.
+          warningKey = done.errorKey || done.error || 'progress.failed';
           toasts.show(serverErrorText(done, i18n.t('progress.failed')), 'error');
         }
       },
@@ -209,6 +220,8 @@
       },
       onError(errorKey) {
         stopped();
+        restorePrevious();
+        warningKey = errorKey;
         toasts.show(i18n.t(errorKey), 'error');
       },
     });
@@ -239,6 +252,7 @@
     jobMessageKey = 'progress.queued';
     mediaProgress = null;
     aiStats = null;
+    previous = { markdown, warningKey };
     markdown = '';
     warningKey = null;
     resumedFilename = null;
@@ -260,6 +274,7 @@
       cancelling = false;
       stage = 'idle';
       activeUploadAbort = null;
+      restorePrevious();
       if (err instanceof DOMException && err.name === 'AbortError') {
         toasts.show(i18n.t('toast.conversionCancelled'), 'info');
       } else {
