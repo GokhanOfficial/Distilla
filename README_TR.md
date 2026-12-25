@@ -1,4 +1,9 @@
-# Distilla
+<h1 align="center">
+  <img src="web/public/favicon.svg" width="72" alt="Distilla icon"><br>
+  Distilla
+</h1>
+
+Distilla; PDF, Office belgesi, görsel, ses veya video dosyalarını düzenlenebilir Markdown’a çevirmek, uzun metinleri özetlemek ve sonucu A4 PDF olarak almak isteyenler için kendi sunucunuzda çalışan bir web uygulamasıdır.
 
 ![Lisans](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Rust](https://img.shields.io/badge/backend-Rust%20%2F%20Axum-orange.svg)
@@ -6,26 +11,62 @@
 
 [English Documentation (README.md)](README.md)
 
-**Distilla**; **PDF, Office belgeleri, görseller, ses ve video** dosyalarını yapay zeka ile temiz, düzenlenebilir **Markdown** formatına dönüştüren, uzun metinleri canlı akışla (streaming) özetleyen ve çevrimdışı KaTeX matematik + sözdizimi vurgulamasıyla **A4 PDF** üreten yüksek verimli bir web uygulamasıdır.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/summary-dark-tr.webp">
+  <img src="docs/images/summary-light-tr.webp" alt="Özetleyici sayfası: solda kaynak Markdown, sağda KaTeX formülü ve maliyet tablosu içeren tamamlanmış özet">
+</picture>
 
-Minimum RAM tüketimi ve anında açılış için **tek derlenmiş Rust binary'si** (Axum + Tokio) içine gömülü **Virtual-DOM'suz Svelte 5** arayüzü ile geliştirilmiştir.
+- Belge, görsel, ses ve videoyu OpenAI uyumlu bir API ile Markdown’a dönüştürür
+- Dönüştürme ve özetleri canlı akıtır; iptal, sunucudaki işi de durdurur
+- Markdown’ı KaTeX matematik ve kod vurgulamasıyla, CDN kullanmadan A4 PDF’e aktarır
+- Svelte 5 arayüzü gömülü tek bir Rust binary’si (Axum + Tokio) olarak çalışır
+- Türkçe ve İngilizce arayüz, karanlık ve aydınlık tema
 
-## Özellikler
+## Ekran Görüntüleri
 
-- **Tek Dosya, Tek Aşamalı Streaming Akışı:** Dosya yerel olarak seçilir; "Dönüştürmeyi Başlat" ile canlı hız/ETA takibi eşliğinde sunucudaki public olmayan izole geçici klasöre stream edilir. Kırılgan ön-yükleme önbelleği yoktur; geçici dosyalar işlem bitiminde, hatada veya iptalde RAII (`Drop`) ile kesin olarak silinir.
-- **Geniş Format Desteği:**
-  - **Belgeler:** PDF, TXT, Markdown (`.md`)
-  - **Office:** DOCX, DOC, PPTX, PPT, XLSX, XLS *(Birincil: LibreOffice headless; isteğe bağlı Google Drive API yedeği)*
-  - **Görseller:** PNG, JPG/JPEG, WebP, GIF
-  - **Ses:** MP3, WAV, OGG, M4A, AAC, OPUS, FLAC, OGA, WebM Audio
-  - **Video:** MP4, MOV, AVI, MKV, WebM, 3GP, M4V, MPEG/MPG, WMV, FLV *(FFmpeg ile ses çıkarılıp MP3'e dönüştürülür)*
-- **Akıllı FFmpeg Medya Sıkıştırma:** 100 MB altındaki native MP3/WAV/OGG dosyaları FFmpeg gerektirmeden doğrudan işlenir. Video ve 100 MB üzeri ses dosyaları dinamik bitrate hesabıyla (32–320 kbps, hedef 95 MB) MP3'e kodlanır.
-- **Gerçek Zamanlı SSE Akışı ve Gerçek İptal:** FFmpeg ilerlemesi ve AI Markdown çıktısı Server-Sent Events ile anlık akar. İptal edildiğinde hem alt süreçler (FFmpeg/LibreOffice) hem de OpenAI HTTP akışı anında durdurulur.
-- **AI Özetleyici:** Metinleri veya dönüştürülen belgeleri canlı önizlemeyle özetler, otomatik açıklayıcı dosya adı üretir.
-- **MD → PDF Stüdyosu:** Çift yönlü senkronize kaydırmalı editör, DOMPurify XSS korumalı önizleme, kod bloklarını asla bozmayan AST tabanlı KaTeX matematik desteği, dış CDN'siz yerel assetler, gerçek çok sayfalı A4 kenar boşlukları ve UTF-16 PDF metadata.
-- **Dinamik Yapılandırma:** Kod içine gömülü model olmadan `.env` üzerinden ayrı Dönüştürücü (`CONVERT_MODELS`) ve Özetleyici (`SUMMARIZE_MODELS`) model listeleri, eksiksiz **TR / EN** dil desteği ve **Karanlık / Aydınlık** tema.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/converter-file-selected-tr.webp" alt="Metinleştirici sayfası: seçilmiş bir PDF, model listesi ve Dönüştürmeyi Başlat düğmesi"><br>
+      Dosyayı ve modeli seçin.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/conversion-result-tr.webp" alt="Dönüştürülen belgenin düzenlenebilir Markdown’ı ve yanında önizlemesi"><br>
+      Markdown’ı önizlemesinin yanında düzenleyin.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/summary-streaming-tr.webp" alt="Özet henüz gelirken Özetleyici: ilerleme çubuğu ve İptal Et düğmesi"><br>
+      Özet üretildikçe ekrana gelir.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/pdf-export-tr.webp" alt="Başlıklar, formül, tablo ve numaralı liste içeren tek bir A4 PDF sayfası"><br>
+      Dışa aktarılan PDF’ten bir sayfa.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/phone-converter-tr.webp" alt="Dar telefon ekranında dosya seçilmiş Metinleştirici sayfası"><br>
+      Telefonda Metinleştirici.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/phone-summary-tr.webp" alt="Dar telefon ekranında kopyalama ve indirme düğmeleriyle tamamlanmış özet"><br>
+      Telefonda özet.
+    </td>
+  </tr>
+</table>
+
+<sub>Görüntülerdeki belge kurgudur; yapay zeka sağlayıcısının yerine yerel bir taklit sunucu kullanılmıştır.</sub>
 
 ## Hızlı Başlangıç
+
+### Gereksinimler
+- **Rust** (`cargo`) ve **Node.js 20+** (yerel derleme için)
+- **OpenAI uyumlu API anahtarı** (OpenAI, OpenRouter, Gemini proxy vb.)
+- **FFmpeg ve FFprobe** (video/ses dönüştürme için)
+- **Chromium / Google Chrome** (Markdown → PDF için)
+- *(İsteğe bağlı)* **LibreOffice (`soffice`)** veya Google Drive OAuth bilgileri (Office → PDF dönüştürme için)
 
 ### Yerel Derleme ve Çalıştırma
 
@@ -67,6 +108,10 @@ docker build -t gokhanofficial/distilla:latest .
 
 Final Docker imajında Node.js runtime'ı yer almaz; yalnızca derlenmiş Rust binary'si ile Chromium, FFmpeg, LibreOffice ve Noto fontları bulunur.
 
+## Ortam Değişkenleri
+
+`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CONVERT_MODELS`, `CONVERT_DEFAULT_MODEL`, `SUMMARIZE_MODELS`, `SUMMARIZE_DEFAULT_MODEL`, `FILENAME_MODEL`, `PDF_INPUT_MODE`, `AI_IDLE_TIMEOUT_SECS`, `MAX_UPLOAD_SIZE_MB`, `AI_MAX_INPUT_MB`, `TEXT_MAX_INPUT_MB`, `MEDIA_*`, `LIBREOFFICE_PATH`, `OFFICE_TIMEOUT_SECS`, `CHROMIUM_PATH`, `PDF_MAX_CONCURRENCY` ve `HEAVY_MAX_CONCURRENCY` dahil tüm ayarlar için [`.env.example`](.env.example) dosyasına bakın.
+
 ### Sunucuyu dışarı açmak
 
 Ek ayar yapılmazsa sunucuya erişebilen herkes AI anahtarınızı kullanabilir. Yayına almadan önce:
@@ -76,7 +121,20 @@ Ek ayar yapılmazsa sunucuya erişebilen herkes AI anahtarınızı kullanabilir.
 - İstemciler yalnızca `CONVERT_MODELS` / `SUMMARIZE_MODELS` içindeki modelleri seçebilir.
 - `CORS_ORIGIN` varsayılan olarak boştur: başka siteler API'yi tarayıcıdan okuyamaz.
 
-Tüm ayarlar için [`.env.example`](.env.example) dosyasına bakın.
+## Özelliklerin ayrıntısı
+
+- **Tek Dosya, Tek Aşamalı Streaming Akışı:** Dosya yerel olarak seçilir; "Dönüştürmeyi Başlat" ile canlı hız/ETA takibi eşliğinde sunucudaki public olmayan izole geçici klasöre stream edilir. Kırılgan ön-yükleme önbelleği yoktur; geçici dosyalar işlem bitiminde, hatada veya iptalde RAII (`Drop`) ile kesin olarak silinir.
+- **Geniş Format Desteği:**
+  - **Belgeler:** PDF, TXT, Markdown (`.md`)
+  - **Office:** DOCX, DOC, PPTX, PPT, XLSX, XLS *(Birincil: LibreOffice headless; isteğe bağlı Google Drive API yedeği)*
+  - **Görseller:** PNG, JPG/JPEG, WebP, GIF
+  - **Ses:** MP3, WAV, OGG, M4A, AAC, OPUS, FLAC, OGA, WebM Audio
+  - **Video:** MP4, MOV, AVI, MKV, WebM, 3GP, M4V, MPEG/MPG, WMV, FLV *(FFmpeg ile ses çıkarılıp MP3'e dönüştürülür)*
+- **Akıllı FFmpeg Medya Sıkıştırma:** 100 MB altındaki native MP3/WAV/OGG dosyaları FFmpeg gerektirmeden doğrudan işlenir. Video ve 100 MB üzeri ses dosyaları dinamik bitrate hesabıyla (32–320 kbps, hedef 95 MB) MP3'e kodlanır.
+- **Gerçek Zamanlı SSE Akışı ve Gerçek İptal:** FFmpeg ilerlemesi ve AI Markdown çıktısı Server-Sent Events ile anlık akar. İptal edildiğinde hem alt süreçler (FFmpeg/LibreOffice) hem de OpenAI HTTP akışı anında durdurulur.
+- **AI Özetleyici:** Metinleri veya dönüştürülen belgeleri canlı önizlemeyle özetler, otomatik açıklayıcı dosya adı üretir.
+- **MD → PDF Stüdyosu:** Çift yönlü senkronize kaydırmalı editör, DOMPurify XSS korumalı önizleme, kod bloklarını asla bozmayan AST tabanlı KaTeX matematik desteği, dış CDN'siz yerel assetler, gerçek çok sayfalı A4 kenar boşlukları ve UTF-16 PDF metadata.
+- **Dinamik Yapılandırma:** Kod içine gömülü model olmadan `.env` üzerinden ayrı Dönüştürücü (`CONVERT_MODELS`) ve Özetleyici (`SUMMARIZE_MODELS`) model listeleri, eksiksiz **TR / EN** dil desteği ve **Karanlık / Aydınlık** tema.
 
 ## Geliştirme
 
