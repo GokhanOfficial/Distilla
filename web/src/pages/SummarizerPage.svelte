@@ -33,6 +33,8 @@
   let warningKey = $state<string | null>(null);
 
   let activeJobId: string | null = null;
+  /** Shown again if a new run ends without producing any text. */
+  let previous = { summary: '', warningKey: null as string | null };
   let unsubscribeSse: (() => void) | null = null;
 
   $effect(() => {
@@ -72,6 +74,12 @@
       unsubscribeSse = null;
     };
 
+    const restorePrevious = () => {
+      if (summary.trim()) return;
+      summary = previous.summary;
+      warningKey = previous.warningKey;
+    };
+
     unsubscribeSse = subscribeToJob('summarize', jobId, {
       onSnapshot(snap) {
         reconnecting = false;
@@ -92,8 +100,12 @@
           if (warningKey) toasts.show(i18n.t(warningKey), 'warning', 8000);
           else toasts.show(i18n.t('toast.summaryComplete'), 'success');
         } else if (done.status === 'cancelled') {
+          restorePrevious();
           toasts.show(i18n.t('toast.summaryCancelled'), 'info');
         } else {
+          restorePrevious();
+          // IncompleteNotice translates keys and shows any other text as it is.
+          warningKey = done.errorKey || done.error || 'progress.failed';
           toasts.show(serverErrorText(done, i18n.t('progress.failed')), 'error');
         }
       },
@@ -102,6 +114,8 @@
       },
       onError(errorKey) {
         stopped();
+        restorePrevious();
+        warningKey = errorKey;
         toasts.show(i18n.t(errorKey), 'error');
       },
     });
@@ -130,6 +144,7 @@
 
     busy = true;
     cancelling = false;
+    previous = { summary, warningKey };
     summary = '';
     warningKey = null;
     aiStats = null;
@@ -141,6 +156,7 @@
     } catch (err) {
       busy = false;
       cancelling = false;
+      ({ summary, warningKey } = previous);
       toasts.show(err instanceof Error ? err.message : i18n.t('progress.failed'), 'error');
     }
   }

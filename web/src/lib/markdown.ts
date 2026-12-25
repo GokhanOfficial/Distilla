@@ -30,7 +30,7 @@ export function renderSafeMarkdown(markdown: string): string {
     const idx = mathPlaceholders.length;
     try {
       mathPlaceholders.push(
-        `<div class="my-3 overflow-x-auto text-center">${katex.renderToString(tex.trim(), {
+        `<div class="math-scroll my-3 text-center">${katex.renderToString(tex.trim(), {
           displayMode: true,
           throwOnError: false,
           strict: false,

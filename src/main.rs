@@ -6,6 +6,7 @@ mod limits;
 mod prompts;
 mod routes;
 mod services;
+mod temp;
 
 use crate::config::AppConfig;
 use crate::jobs::JobManager;
@@ -42,15 +43,11 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let config = Arc::new(AppConfig::load());
-
-    // Clean stale temp directories from previous runs
-    if config.temp_root.exists() {
-        if let Err(err) = std::fs::remove_dir_all(&config.temp_root) {
-            tracing::warn!("Could not clean stale temp dir: {}", err);
-        }
-    }
-    std::fs::create_dir_all(&config.temp_root)?;
+    let mut config = AppConfig::load();
+    // Lives until the server stops; its lock marks the folder as in use.
+    let temp = temp::claim(&config.temp_root)?;
+    config.temp_root = temp.path.clone();
+    let config = Arc::new(config);
 
     let state = build_state(config.clone());
     let jobs = state.jobs.clone();
@@ -293,14 +290,26 @@ mod tests {
     use serde_json::{json, Value};
     use std::time::Duration;
 
-    /// A chat-completions endpoint that echoes the model and stops at the token limit;
-    /// model "slow" never answers.
+    /// A chat-completions endpoint that echoes the model and stops at the token limit.
+    /// Model "slow" never answers, "broken" fails with a 500 and "quota" sends some text
+    /// followed by an error event.
     async fn spawn_fake_ai() -> String {
         async fn completions(body: String) -> Response {
             let body: Value = serde_json::from_str(&body).unwrap();
             let model = body["model"].as_str().unwrap().to_string();
             if model == "slow" {
                 tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            if model == "broken" {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "overloaded").into_response();
+            }
+            if model == "quota" {
+                return format!(
+                    "data: {}\n\ndata: {}\n\n",
+                    json!({"choices":[{"delta":{"content":"partial"}}]}),
+                    json!({"error":{"message":"quota exceeded"}})
+                )
+                .into_response();
             }
             format!(
                 "data: {}\n\ndata: [DONE]\n\n",
@@ -339,7 +348,7 @@ mod tests {
             &mut config.openai.convert_models,
             &mut config.openai.summarize_models,
         ] {
-            *models = ["cheap", "slow"]
+            *models = ["cheap", "slow", "broken", "quota"]
                 .map(|id| crate::config::ModelOption {
                     id: id.into(),
                     label: id.into(),
@@ -416,6 +425,27 @@ mod tests {
         assert_eq!(snapshot["status"], "completed");
         assert_eq!(snapshot["markdown"], "cheap");
         assert_eq!(snapshot["warningKey"], "warnings.aiLength");
+    }
+
+    #[tokio::test]
+    async fn ai_failures_have_a_translatable_key_and_keep_the_text() {
+        let base = spawn_app(|_| {}).await;
+        for (model, text) in [("broken", ""), ("quota", "partial")] {
+            let request = json!({"markdown": "hi", "model": model});
+            let (status, body) = post_json(&base, "/api/summarize/jobs", request, "").await;
+            assert_eq!(status, 202);
+            let url = format!(
+                "{}/api/summarize/jobs/{}",
+                base,
+                body["jobId"].as_str().unwrap()
+            );
+            let events = reqwest::get(format!("{}/events", url)).await.unwrap();
+            events.text().await.unwrap();
+            let snapshot: Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
+            assert_eq!(snapshot["status"], "failed", "{model}");
+            assert_eq!(snapshot["markdown"], text, "{model}");
+            assert_eq!(snapshot["errorKey"], "errors.aiRequestFailed", "{model}");
+        }
     }
 
     #[tokio::test]

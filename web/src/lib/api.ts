@@ -113,6 +113,15 @@ export function serverErrorText(
   return data.error || fallback;
 }
 
+/** fetch() that reports an unreachable server in the user's language. */
+async function request(url: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch {
+    throw new Error(i18n.t('toast.serverUnreachable'));
+  }
+}
+
 async function readJson(res: Response) {
   return res.json().catch(() => ({}));
 }
@@ -171,10 +180,10 @@ export function startConversionUpload(
         if (xhr.status >= 200 && xhr.status < 300 && data.jobId) {
           resolve({ jobId: data.jobId });
         } else {
-          reject(new Error(serverErrorText(data, `Upload failed (HTTP ${xhr.status})`)));
+          reject(new Error(serverErrorText(data, i18n.t('errors.uploadFailed'))));
         }
       } catch {
-        reject(new Error(`Upload failed (HTTP ${xhr.status})`));
+        reject(new Error(i18n.t('errors.uploadFailed')));
       }
     });
 
@@ -183,7 +192,7 @@ export function startConversionUpload(
     });
 
     xhr.addEventListener('error', () => {
-      reject(new Error('Network error during upload'));
+      reject(new Error(i18n.t('toast.serverUnreachable')));
     });
 
     xhr.open('POST', '/api/convert/jobs');
@@ -197,14 +206,14 @@ export function startConversionUpload(
 }
 
 export async function startSummarizeJob(markdown: string, model: string): Promise<{ jobId: string }> {
-  const res = await fetch('/api/summarize/jobs', {
+  const res = await request('/api/summarize/jobs', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ markdown, model }),
   });
   const data = await readJson(res);
   if (!res.ok || !data.jobId) {
-    throw new Error(serverErrorText(data, `Failed to start summarization (HTTP ${res.status})`));
+    throw new Error(serverErrorText(data, i18n.t('errors.serverError')));
   }
   return { jobId: data.jobId };
 }
@@ -216,7 +225,7 @@ export async function cancelJob(kind: JobKind, jobId: string): Promise<void> {
 }
 
 export async function generateTitle(markdown: string, model?: string): Promise<string> {
-  const res = await fetch('/api/generate-title', {
+  const res = await request('/api/generate-title', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ markdown, model }),
@@ -227,16 +236,14 @@ export async function generateTitle(markdown: string, model?: string): Promise<s
 }
 
 export async function generatePdfBlob(markdown: string, filename: string): Promise<{ blob: Blob; filename: string }> {
-  const res = await fetch('/api/pdf', {
+  const res = await request('/api/pdf', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ markdown, filename }),
   });
 
   if (!res.ok) {
-    throw new Error(
-      serverErrorText(await readJson(res), `PDF generation failed (HTTP ${res.status})`),
-    );
+    throw new Error(serverErrorText(await readJson(res), i18n.t('errors.pdfFailed')));
   }
 
   const blob = await res.blob();

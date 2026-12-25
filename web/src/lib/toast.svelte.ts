@@ -10,7 +10,7 @@ class ToastStore {
   items = $state<ToastItem[]>([]);
   private nextId = 1;
 
-  show(message: string, type: ToastType = 'info', durationMs = 3500) {
+  show(message: string, type: ToastType = 'info', durationMs = type === 'error' ? 8000 : 3500) {
     const id = this.nextId++;
     this.items = [...this.items, { id, message, type }];
     setTimeout(() => {

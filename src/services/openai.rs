@@ -349,7 +349,7 @@ impl OpenAiService {
             _ = cancel_token.cancelled() => return Err(anyhow!("Cancelled")),
             res = tokio::time::timeout(idle_timeout, send_fut) => res
                 .map_err(|_| ai_timeout(idle_timeout))?
-                .context("Failed to connect to AI API")?,
+                .map_err(|err| ai_failed(format!("Failed to connect to AI API: {err}")))?,
         };
 
         let status = response.status();
@@ -368,7 +368,11 @@ impl OpenAiService {
                         text.chars().take(300).collect()
                     }
                 });
-            return Err(anyhow!("AI API error ({}): {}", status.as_u16(), detail));
+            return Err(ai_failed(format!(
+                "AI API error ({}): {}",
+                status.as_u16(),
+                detail
+            )));
         }
 
         let mut stream = response.bytes_stream();
@@ -398,11 +402,16 @@ impl OpenAiService {
                     broke_off = Some(Incomplete::Stalled);
                     break;
                 }
-                Ok(Some(Err(err))) => return Err(err).context("AI stream read error"),
+                Ok(Some(Err(err))) => {
+                    return Err(ai_failed(format!("AI stream read error: {err}")))
+                }
                 Err(_) => return Err(ai_timeout(idle_timeout)),
             };
             for delta in deltas {
                 on_chunk(delta).await;
+            }
+            if let Some(err) = parser.error.take() {
+                return Err(err);
             }
         }
 
@@ -418,6 +427,11 @@ fn ai_timeout(limit: Duration) -> anyhow::Error {
     .into()
 }
 
+/// The provider refused, broke or could not be reached; `detail` goes to the log.
+fn ai_failed(detail: String) -> anyhow::Error {
+    KeyedError::new("errors.aiRequestFailed", detail).into()
+}
+
 /// Incremental parser for a chat-completions SSE stream.
 #[derive(Default)]
 struct StreamParser {
@@ -428,6 +442,8 @@ struct StreamParser {
     done: bool,
     done_marker: bool,
     saw_event: bool,
+    /// An error event that followed text in the same network chunk; the text goes out first.
+    error: Option<anyhow::Error>,
     /// Non-SSE lines, kept until the first event: the whole response is plain JSON if a
     /// proxy ignored `stream: true`.
     plain: Vec<u8>,
@@ -444,7 +460,14 @@ impl StreamParser {
         let mut deltas = Vec::new();
         while let Some(newline_pos) = self.buffer.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.buffer.drain(..=newline_pos).collect();
-            deltas.extend(self.line(&line)?);
+            match self.line(&line) {
+                Ok(delta) => deltas.extend(delta),
+                Err(err) if deltas.is_empty() => return Err(err),
+                Err(err) => {
+                    self.error = Some(err);
+                    break;
+                }
+            }
             if self.done {
                 break;
             }
@@ -495,7 +518,7 @@ impl StreamParser {
 
     fn completion(&mut self, parsed: &Value, content_ptr: &str) -> Result<Option<String>> {
         if let Some(err) = extract_api_error(parsed) {
-            return Err(anyhow!("AI API error: {}", err));
+            return Err(ai_failed(format!("AI API error: {}", err)));
         }
         if let Some(reason) = parsed
             .pointer("/choices/0/finish_reason")
