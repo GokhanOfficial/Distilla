@@ -1,4 +1,9 @@
-# Distilla
+<h1 align="center">
+  <img src="web/public/favicon.svg" width="72" alt="Distilla icon"><br>
+  Distilla
+</h1>
+
+Distilla is a self-hosted web app for people who need to turn PDFs, Office documents, images, audio or video into editable Markdown, summarize long texts and export the result as an A4 PDF.
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Rust](https://img.shields.io/badge/backend-Rust%20%2F%20Axum-orange.svg)
@@ -6,24 +11,53 @@
 
 [Türkçe Dokümantasyon (README_TR.md)](README_TR.md)
 
-**Distilla** is a high-efficiency, low-memory AI workspace that distills **PDF, Office documents, images, audio, and video** into clean, editable **Markdown**, summarizes long texts with live streaming, and exports publication-grade **A4 PDFs** with offline KaTeX math and syntax highlighting.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/summary-dark-en.webp">
+  <img src="docs/images/summary-light-en.webp" alt="Summarizer page with the source Markdown on the left and a finished summary on the right, showing a KaTeX formula and a cost table">
+</picture>
 
-Built as a **single compiled Rust binary** (Axum + Tokio) embedding a **Virtual-DOM-free Svelte 5** frontend for minimal RAM usage and instant startup.
+- Converts documents, images, audio and video to Markdown through an OpenAI-compatible API
+- Streams conversions and summaries live, and cancelling stops the work on the server
+- Exports Markdown to A4 PDF with KaTeX math and syntax highlighting, without a CDN
+- Ships as one Rust binary (Axum + Tokio) with an embedded Svelte 5 interface
+- Turkish and English interface, dark and light theme
 
-## Features
+## Screenshots
 
-- **Single-File, Single-Step Streaming Pipeline:** Select a file locally, then upload with real-time progress (speed & ETA) directly to an isolated non-public temp directory. No fragile pre-upload cache, no orphan files — temporary directories are unconditionally cleaned up via RAII (`Drop`) on completion, error, or cancellation.
-- **Broad Format Support:**
-  - **Documents:** PDF, TXT, Markdown (`.md`)
-  - **Office:** DOCX, DOC, PPTX, PPT, XLSX, XLS *(LibreOffice headless primary; optional Google Drive API fallback)*
-  - **Images:** PNG, JPG/JPEG, WebP, GIF
-  - **Audio:** MP3, WAV, OGG, M4A, AAC, OPUS, FLAC, OGA, WebM Audio
-  - **Video:** MP4, MOV, AVI, MKV, WebM, 3GP, M4V, MPEG/MPG, WMV, FLV *(audio extracted and encoded via FFmpeg)*
-- **Smart FFmpeg Media Compression:** Native MP3/WAV/OGG under 100 MB bypass FFmpeg completely. Videos and oversized audio files are automatically encoded to MP3 with dynamic bitrate calculation (32–320 kbps targeting 95 MB) and real-time progress + process-group cancellation.
-- **Real-Time SSE Streaming & True Cancellation:** Live Server-Sent Events stream FFmpeg progress and AI Markdown deltas to the UI; cancelling aborts both child processes and the upstream OpenAI HTTP stream immediately.
-- **AI Summarizer:** Turn notes or converted Markdown into structured summaries with live preview, cancellation, and auto-generated filenames.
-- **MD → PDF Studio:** Split Markdown editor with synchronized scrolling, XSS-safe DOMPurify preview, AST-level KaTeX math (never corrupts code blocks), offline local KaTeX & Highlight.js assets, proper multi-page A4 margins, concurrency limiting, and UTF-16 PDF metadata.
-- **Dynamic Configuration:** Separate `.env`-driven model lists for Converter (`CONVERT_MODELS`) and Summarizer (`SUMMARIZE_MODELS`) with zero hardcoded models, full **TR / EN** localization, and **Dark / Light** theme support.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/converter-file-selected-en.webp" alt="Converter page with a PDF file selected, a model list and the Start Conversion button"><br>
+      Pick a file and a model.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/conversion-result-en.webp" alt="Converted document as editable Markdown next to its rendered preview"><br>
+      Edit the converted Markdown next to its preview.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/summary-streaming-en.webp" alt="Summarizer while the summary is still arriving, with a progress bar and a Cancel button"><br>
+      The summary appears as it is generated.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/pdf-export-en.webp" alt="One A4 PDF page with headings, a formula, a table and a numbered list"><br>
+      A page from the exported PDF.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/phone-converter-en.webp" alt="Converter page on a narrow phone screen with a file selected"><br>
+      Converter on a phone.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/phone-summary-en.webp" alt="Finished summary on a narrow phone screen with copy and download buttons"><br>
+      Summary on a phone.
+    </td>
+  </tr>
+</table>
+
+<sub>The screenshots show an invented document; a local stub stood in for the AI provider.</sub>
 
 ## Quick Start
 
@@ -86,6 +120,21 @@ Without further settings anyone who can reach the server can use your AI key. Be
 - `MAX_ACTIVE_JOBS` and `MAX_JOBS_PER_IP` cap concurrent work. Behind Cloudflare or several proxies, see `CLIENT_IP_HEADER`.
 - Clients can only choose models listed in `CONVERT_MODELS` / `SUMMARIZE_MODELS`.
 - `CORS_ORIGIN` is unset by default: other websites cannot read the API from a browser.
+
+## Features in detail
+
+- **Single-File, Single-Step Streaming Pipeline:** Select a file locally, then upload with real-time progress (speed & ETA) directly to an isolated non-public temp directory. No fragile pre-upload cache, no orphan files — temporary directories are unconditionally cleaned up via RAII (`Drop`) on completion, error, or cancellation.
+- **Broad Format Support:**
+  - **Documents:** PDF, TXT, Markdown (`.md`)
+  - **Office:** DOCX, DOC, PPTX, PPT, XLSX, XLS *(LibreOffice headless primary; optional Google Drive API fallback)*
+  - **Images:** PNG, JPG/JPEG, WebP, GIF
+  - **Audio:** MP3, WAV, OGG, M4A, AAC, OPUS, FLAC, OGA, WebM Audio
+  - **Video:** MP4, MOV, AVI, MKV, WebM, 3GP, M4V, MPEG/MPG, WMV, FLV *(audio extracted and encoded via FFmpeg)*
+- **Smart FFmpeg Media Compression:** Native MP3/WAV/OGG under 100 MB bypass FFmpeg completely. Videos and oversized audio files are automatically encoded to MP3 with dynamic bitrate calculation (32–320 kbps targeting 95 MB) and real-time progress + process-group cancellation.
+- **Real-Time SSE Streaming & True Cancellation:** Live Server-Sent Events stream FFmpeg progress and AI Markdown deltas to the UI; cancelling aborts both child processes and the upstream OpenAI HTTP stream immediately.
+- **AI Summarizer:** Turn notes or converted Markdown into structured summaries with live preview, cancellation, and auto-generated filenames.
+- **MD → PDF Studio:** Split Markdown editor with synchronized scrolling, XSS-safe DOMPurify preview, AST-level KaTeX math (never corrupts code blocks), offline local KaTeX & Highlight.js assets, proper multi-page A4 margins, concurrency limiting, and UTF-16 PDF metadata.
+- **Dynamic Configuration:** Separate `.env`-driven model lists for Converter (`CONVERT_MODELS`) and Summarizer (`SUMMARIZE_MODELS`) with zero hardcoded models, full **TR / EN** localization, and **Dark / Light** theme support.
 
 ## Development
 
