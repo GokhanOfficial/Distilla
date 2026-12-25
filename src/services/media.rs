@@ -1,4 +1,5 @@
 use crate::config::{find_in_path, MediaConfig};
+use crate::error::{tool_failed, KeyedError};
 use crate::formats::{FormatKind, FormatSpec};
 use crate::jobs::MediaProgress;
 use crate::services::process;
@@ -68,7 +69,7 @@ impl MediaEncoder {
 
     pub fn calculate_bitrate(&self, duration_secs: f64, target_bytes: u64) -> Result<u32> {
         if !duration_secs.is_finite() || duration_secs <= 0.0 {
-            return Err(anyhow!("Media duration must be greater than zero"));
+            return Err(damaged("media duration is not above zero"));
         }
         let safe_bytes = (target_bytes as f64) * 0.94;
         let kbps = ((safe_bytes * 8.0) / duration_secs / 1000.0).floor() as u32;
@@ -86,13 +87,13 @@ impl MediaEncoder {
         let estimated = self.estimate_size_bytes(duration_secs, self.config.min_audio_bitrate_kbps);
         if estimated > self.max_output_bytes() {
             let est_mb = estimated as f64 / (1024.0 * 1024.0);
-            return Err(anyhow!(
+            return Err(too_long(format!(
                 "Media cannot fit under {}MB even at {}kbps minimum bitrate (duration: {}s, estimated: {:.1}MB)",
                 self.config.max_output_size_mb,
                 self.config.min_audio_bitrate_kbps,
                 duration_secs.round() as u64,
                 est_mb
-            ));
+            )));
         }
         Ok(())
     }
@@ -116,35 +117,13 @@ impl MediaEncoder {
             process::run("ffprobe", cmd, FFPROBE_TIMEOUT, cancel_token, |_| async {}).await?;
 
         if !output.status.success() {
-            return Err(anyhow!(
-                "ffprobe failed: {}",
+            return Err(damaged(format!(
+                "ffprobe: {}",
                 output.stderr_tail.join(" | ")
-            ));
+            )));
         }
 
-        let parsed: FfprobeOutput =
-            serde_json::from_slice(&output.stdout).context("Invalid ffprobe JSON output")?;
-
-        let has_audio = parsed
-            .streams
-            .unwrap_or_default()
-            .iter()
-            .any(|s| s.codec_type.as_deref() == Some("audio"));
-
-        if !has_audio {
-            return Err(anyhow!("No audio stream found in media file"));
-        }
-
-        let duration = parsed
-            .format
-            .and_then(|f| f.duration)
-            .and_then(|d| d.parse::<f64>().ok())
-            .filter(|d| d.is_finite() && *d > 0.0)
-            .ok_or_else(|| anyhow!("Could not determine media duration"))?;
-
-        Ok(MediaInfo {
-            duration_seconds: duration,
-        })
+        media_info(&output.stdout)
     }
 
     pub async fn prepare_audio<F, Fut>(
@@ -176,12 +155,11 @@ impl MediaEncoder {
             }
         }
 
-        if !self.is_ffmpeg_available() {
-            return Err(anyhow!("FFmpeg is not installed or FFMPEG_PATH is invalid"));
-        }
-        if !self.is_ffprobe_available() {
-            return Err(anyhow!(
-                "FFprobe is not installed or FFPROBE_PATH is invalid"
+        if !self.is_ffmpeg_available() || !self.is_ffprobe_available() {
+            return Err(tool_failed(
+                "errors.toolMissing",
+                "FFmpeg is not available on the server",
+                "check FFMPEG_PATH and FFPROBE_PATH",
             ));
         }
 
@@ -230,12 +208,10 @@ impl MediaEncoder {
 
             if bitrate <= self.config.min_audio_bitrate_kbps {
                 let out_mb = out_size as f64 / (1024.0 * 1024.0);
-                return Err(anyhow!(
+                return Err(too_long(format!(
                     "Encoded MP3 still exceeds {}MB at {}kbps ({:.1}MB)",
-                    self.config.max_output_size_mb,
-                    self.config.min_audio_bitrate_kbps,
-                    out_mb
-                ));
+                    self.config.max_output_size_mb, self.config.min_audio_bitrate_kbps, out_mb
+                )));
             }
 
             // Compute next lower bitrate and allow the next iteration to actually try it (including min bitrate)
@@ -244,10 +220,10 @@ impl MediaEncoder {
             bitrate = next_kbps.max(self.config.min_audio_bitrate_kbps);
         }
 
-        Err(anyhow!(
+        Err(too_long(format!(
             "Failed to compress audio under {}MB within 3 attempts",
             self.config.max_output_size_mb
-        ))
+        )))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -324,15 +300,10 @@ impl MediaEncoder {
 
         if !output.status.success() {
             let err_summary = output.stderr_tail.join(" | ");
-            return Err(anyhow!(
+            return Err(damaged(format!(
                 "FFmpeg exited with {}: {}",
-                output.status,
-                if err_summary.is_empty() {
-                    "unknown error".to_string()
-                } else {
-                    err_summary
-                }
-            ));
+                output.status, err_summary
+            )));
         }
 
         on_progress(MediaProgress {
@@ -349,6 +320,47 @@ impl MediaEncoder {
     }
 }
 
+fn damaged(detail: impl std::fmt::Display) -> anyhow::Error {
+    tool_failed(
+        "errors.mediaDamaged",
+        "The audio or video file could not be read",
+        detail,
+    )
+}
+
+fn too_long(message: String) -> anyhow::Error {
+    KeyedError::new("errors.mediaTooLong", message).into()
+}
+
+/// Reads ffprobe's JSON report: the file needs an audio stream and a duration.
+fn media_info(report: &[u8]) -> Result<MediaInfo> {
+    let parsed: FfprobeOutput =
+        serde_json::from_slice(report).context("Invalid ffprobe JSON output")?;
+
+    let has_audio = parsed
+        .streams
+        .unwrap_or_default()
+        .iter()
+        .any(|s| s.codec_type.as_deref() == Some("audio"));
+
+    if !has_audio {
+        return Err(
+            KeyedError::new("errors.noAudioTrack", "No audio stream found in media file").into(),
+        );
+    }
+
+    let duration = parsed
+        .format
+        .and_then(|f| f.duration)
+        .and_then(|d| d.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .ok_or_else(|| damaged("ffprobe reported no duration"))?;
+
+    Ok(MediaInfo {
+        duration_seconds: duration,
+    })
+}
+
 /// Both `out_time_us` and (despite its name) `out_time_ms` are in microseconds.
 fn parse_out_time_secs(line: &str) -> Option<f64> {
     line.strip_prefix("out_time_us=")
@@ -360,6 +372,7 @@ fn parse_out_time_secs(line: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::error_key;
 
     fn test_encoder() -> MediaEncoder {
         MediaEncoder::new(MediaConfig {
@@ -392,6 +405,32 @@ mod tests {
         assert!(enc
             .calculate_bitrate(0.0, enc.target_output_bytes())
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_file_is_reported_as_damaged() {
+        let mut enc = test_encoder();
+        enc.config.ffprobe_path = "false".into();
+        let err = enc
+            .probe(Path::new("x.mp4"), &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error_key(&err), Some("errors.mediaDamaged"));
+    }
+
+    #[test]
+    fn a_file_without_audio_says_so() {
+        let err = media_info(br#"{"streams":[{"codec_type":"video"}],"format":{"duration":"3"}}"#)
+            .unwrap_err();
+        assert_eq!(error_key(&err), Some("errors.noAudioTrack"));
+    }
+
+    #[test]
+    fn too_long_media_has_its_own_message() {
+        let err = test_encoder()
+            .ensure_fits_minimum_bitrate(36000.0)
+            .unwrap_err();
+        assert_eq!(error_key(&err), Some("errors.mediaTooLong"));
     }
 
     #[test]

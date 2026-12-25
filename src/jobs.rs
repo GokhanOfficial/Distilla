@@ -278,8 +278,13 @@ impl JobManager {
 
     /// Text streamed so far stays in the snapshot.
     pub async fn fail(&self, id: &str, err: &anyhow::Error) {
-        let error_msg = err.to_string();
-        let error_key = error_key(err);
+        // Anything without a key is unexpected: its text stays in the log (the caller's).
+        let key = error_key(err);
+        let error_msg = match key {
+            Some(_) => err.to_string(),
+            None => "Unexpected error; see the server log".to_string(),
+        };
+        let error_key = Some(key.unwrap_or("errors.serverError"));
         let mut jobs = self.jobs.write().await;
         let Some(entry) = jobs.get_mut(id) else {
             return;
@@ -352,5 +357,21 @@ impl JobManager {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unknown_failure_gets_a_key_and_no_internals() {
+        let jobs = JobManager::new();
+        let (id, _) = jobs.create_job(JobKind::Convert, None).await;
+        jobs.fail(&id, &anyhow::anyhow!("open /tmp/secret/input: os error 5"))
+            .await;
+        let snapshot = jobs.get_snapshot(&id).await.unwrap();
+        assert_eq!(snapshot.error_key.as_deref(), Some("errors.serverError"));
+        assert!(!snapshot.error.unwrap().contains("/tmp"));
     }
 }
